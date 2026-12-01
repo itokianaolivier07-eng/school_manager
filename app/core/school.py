@@ -14,6 +14,7 @@ EXPENSE_CATEGORIES = {
 }
 METHODS = {"cash": "Espèces", "mobile_money": "Mobile Money", "bank": "Banque / virement"}
 KINDS = {"registration": "Inscription", "monthly": "Écolage"}
+ENROLLMENT_TYPES = {"new": "Nouvelle inscription", "returning": "Réinscription"}
 FIXED_FEE_ITEMS = {
     "droit": "Droit",
     "photocopie": "Photocopie",
@@ -38,6 +39,7 @@ FEE_ITEM_LABELS = {
     **{code: MONTH_NAMES[month] for month, code in MONTH_FEE_CODES.items()},
 }
 FEE_ITEM_CODES = CORE_FEE_CODES + tuple(MONTHS_BY_FEE_CODE) + ACTIVITY_FEE_CODES
+FEE_DUE_DATE_FIELDS = {code: f"due_date_{code}" for code in FEE_ITEM_CODES}
 FEE_AMOUNT_FIELDS = {
     "droit": "droit_amount",
     "photocopie": "photocopy_amount",

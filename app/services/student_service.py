@@ -65,14 +65,18 @@ class StudentService(CrudService):
         row = self.db.one("SELECT school_year FROM classes WHERE id=?", (class_id,))
         return row["school_year"] if row else None
 
-    def page(self, search="", sort=None, desc=None, page=0, size=config.PAGE_SIZE):
+    def page(self, search="", sort=None, desc=None, page=0, size=config.PAGE_SIZE, class_id=None):
         self.ctx.session.require(self.read_perm)
         page, size = normalize_pagination(page, size)
         desc = self.default_desc if desc is None else desc
         rows = self.repo.page_for_year(
-            self.school_year, search, sort, desc, size, page * size)
-        total = self.repo.count_for_year(self.school_year, search)
+            self.school_year, search, sort, desc, size, page * size, class_id)
+        total = self.repo.count_for_year(self.school_year, search, class_id)
         return Page(rows, total, page, size)
+
+    def class_student_counts(self, search=""):
+        self.ctx.session.require(self.read_perm)
+        return self.repo.class_student_counts(self.school_year, search)
 
     def get(self, id_):
         self.ctx.session.require(self.read_perm)
@@ -86,7 +90,7 @@ class StudentService(CrudService):
     def validate(self, data):
         return {
             "matricule": V.text(data, "matricule", "Matricule", required=False, max_len=20,
-                                upper=True, pattern=V.CODE_RE),
+                                upper=True, pattern=V.MATRICULE_RE),
             "first_name": V.text(data, "first_name", "Prénom", max_len=60, pattern=V.NAME_RE),
             "last_name": V.text(data, "last_name", "Nom", max_len=60, pattern=V.NAME_RE),
             "birth_date": self._birth_date(data),
@@ -109,6 +113,9 @@ class StudentService(CrudService):
             "tuition_discount": V.integer(data, "tuition_discount", "Remise", minimum=0, maximum=100) or 0,
             "address": V.text(data, "address", "Adresse", required=False, max_len=200),
             "class_id": V.integer(data, "class_id", "Classe", minimum=1),
+            "enrollment_type": V.choice(
+                data, "enrollment_type", "Type d'inscription",
+                tuple(school.ENROLLMENT_TYPES), required=False),
             "status": V.choice(data, "status", "Statut", STATUSES, default="active"),
         }
 
@@ -143,10 +150,12 @@ class StudentService(CrudService):
         class_year = self._class_year(class_id) if class_id is not None else None
         if class_id is not None and class_year != self.school_year:
             raise ValidationError("La classe doit appartenir à l'année scolaire sélectionnée.")
+        clean["enrollment_type"] = clean["enrollment_type"] or "new"
         with self.db.transaction():
             try:
                 student_id = self.repo.insert(clean)
-                self.repo.enroll(student_id, class_id, self.school_year)
+                self.repo.enroll(
+                    student_id, class_id, self.school_year, clean["enrollment_type"])
             except sqlite3.IntegrityError as e:
                 raise translate_integrity(e) from e
             log_event(self.ctx, "create", self.entity, student_id, clean_detail(clean))
@@ -165,29 +174,52 @@ class StudentService(CrudService):
         if class_id is not None and class_year != self.school_year:
             raise ValidationError("La classe doit appartenir à l'année scolaire sélectionnée.")
         enrollment_year = self.school_year
+        enrollment_type = clean["enrollment_type"]
+        if enrollment_type is None:
+            existing_enrollment = self.db.one(
+                "SELECT enrollment_type FROM student_enrollments "
+                "WHERE student_id=? AND school_year=?", (id_, enrollment_year))
+            enrollment_type = (existing_enrollment["enrollment_type"] if existing_enrollment
+                               else self.default_enrollment_type(id_, enrollment_year))
+        clean["enrollment_type"] = enrollment_type
         with self.db.transaction():
             try:
                 if not self.repo.update(id_, clean):
                     raise NotFoundError("Élément introuvable.")
                 self.db.execute(
-                    "INSERT INTO student_enrollments(student_id, school_year, class_id) "
-                    "VALUES(?,?,?) ON CONFLICT(student_id, school_year) "
-                    "DO UPDATE SET class_id=excluded.class_id",
-                    (id_, enrollment_year, class_id))
+                    "INSERT INTO student_enrollments"
+                    "(student_id, school_year, class_id, enrollment_type) VALUES(?,?,?,?) "
+                    "ON CONFLICT(student_id, school_year) DO UPDATE SET "
+                    "class_id=excluded.class_id, enrollment_type=excluded.enrollment_type",
+                    (id_, enrollment_year, class_id, enrollment_type))
             except sqlite3.IntegrityError as e:
                 raise translate_integrity(e) from e
             log_event(self.ctx, "update", self.entity, id_, clean_detail(clean))
 
-    def enroll_existing(self, student_id, class_id, school_year):
+    def default_enrollment_type(self, student_id, school_year):
+        self.ctx.session.require(self.write_perm)
+        prior = self.db.one(
+            "SELECT 1 FROM student_enrollments "
+            "WHERE student_id=? AND school_year < ? LIMIT 1",
+            (student_id, school_year))
+        return "returning" if prior else "new"
+
+    def enroll_existing(self, student_id, class_id, school_year, enrollment_type=None):
         self.ctx.session.require(self.write_perm)
         school_year = V.school_year({"school_year": school_year}, "school_year")
         if self._class_year(class_id) != school_year:
             raise ValidationError("La classe doit appartenir à l’année scolaire sélectionnée.")
+        if enrollment_type is None:
+            enrollment_type = self.default_enrollment_type(student_id, school_year)
+        else:
+            enrollment_type = V.choice(
+                {"enrollment_type": enrollment_type}, "enrollment_type",
+                "Type d'inscription", tuple(school.ENROLLMENT_TYPES))
         with self.db.transaction():
             if self.db.one("SELECT id FROM students WHERE id=?", (student_id,)) is None:
                 raise NotFoundError("Élève introuvable.")
             try:
-                self.repo.enroll(student_id, class_id, school_year)
+                self.repo.enroll(student_id, class_id, school_year, enrollment_type)
             except sqlite3.IntegrityError as e:
                 raise translate_integrity(e) from e
 

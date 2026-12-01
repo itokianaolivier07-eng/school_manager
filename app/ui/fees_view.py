@@ -1,5 +1,6 @@
 """Écolages : encaissement, reçus PDF, impayés, historique et tarifs."""
 import html
+from datetime import date
 
 from PyQt6.QtCore import QSignalBlocker, QTimer, Qt
 from PyQt6.QtGui import QBrush, QColor, QPageSize, QPdfWriter, QTextDocument
@@ -82,7 +83,7 @@ class CollectTab(QWidget):
         self.on_change = on_change
         self.student_id, self.rows = None, []
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Rechercher un élève (nom, prénom ou matricule)…")
+        self.search.setPlaceholderText("Rechercher un élève (nom, prénom(s), matricule ou classe)…")
         self.search.setMaxLength(100)
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
@@ -191,12 +192,14 @@ class CollectTab(QWidget):
             return QMessageBox.information(self, "Écolage", "Sélectionnez d'abord un élève.")
         cur = self.rows[self.table.currentRow()] if 0 <= self.table.currentRow() < len(self.rows) else None
         initial = {"fee_code": cur["fee_code"] if cur else school.MONTH_FEE_CODES[school.SCHOOL_MONTHS[0]],
-                   "amount": cur["balance"] if cur else 0, "method": "cash"}
+                   "amount": cur["balance"] if cur else 0, "method": "cash",
+                   "paid_at": date.today().isoformat()}
         fields = [
             Field("fee_code", "Poste", "combo", required=True,
                   choices=lambda: [(school.FEE_ITEM_LABELS[k], k) for k in school.FEE_ITEM_CODES]),
             Field("amount", "Montant (Ar)", "number", required=True, minimum=0, maximum=school.MAX_AMOUNT,
                   decimals=0, step=1000),
+            Field("paid_at", "Date réelle du paiement", "date", required=True),
             Field("method", "Mode de paiement", "combo", required=True,
                   choices=lambda: [(v, k) for k, v in school.METHODS.items()]),
             Field("reference", "Référence (n° transaction, facultatif)", max_len=60)]
@@ -450,6 +453,16 @@ class FeesView(QWidget):
                 show_toast(view, "Paiement annulé", "info")
                 view.notify_changed()
 
+        def cancel_selected(view, rows):
+            reason, ok = QInputDialog.getText(
+                view, "Annuler les paiements",
+                f"Motif commun d'annulation pour {len(rows)} paiement(s) :")
+            if ok:
+                count = services.payments.cancel_many(
+                    (row["id"] for row in rows), reason)
+                show_toast(view, f"{count} paiement(s) annulé(s)", "info")
+                view.notify_changed()
+
         years, classes = services.payments.history_filter_options()
         self.history_year = QComboBox()
         self.history_year.setObjectName("historySchoolYearFilter")
@@ -473,6 +486,9 @@ class FeesView(QWidget):
         self.history = CrudView(services.payments, pay_cols, [], ctx, noun="paiement", read_only=True,
                                 extra_actions=[("Reçu PDF", receipt, "payments.read"),
                                                ("Annuler le paiement", cancel, "payments.cancel")],
+                                selection_actions=[(
+                                    "Annuler les paiements sélectionnés", cancel_selected,
+                                    "payments.cancel")],
                                 show_row_actions=False,
                                 on_change=on_change,
                                 page_loader=lambda search, sort, desc, page: services.payments.history_page(
@@ -488,7 +504,8 @@ class FeesView(QWidget):
         self.tabs.addTab(history_tab, "Historique")
         if ctx.session.can("fees.read"):
             amount_fields = [
-                ("droit_amount", "Droit"),
+                ("droit_amount", "Droit nouvelle inscription"),
+                ("droit_returning_amount", "Droit réinscription"),
                 ("photocopy_amount", "Photocopie"),
                 ("uniform_amount", "Tenue"),
                 ("activity_1_amount", "Calendrier"),

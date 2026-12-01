@@ -3,10 +3,10 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import QItemSelectionModel, Qt
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDateEdit, QDialogButtonBox,
-                             QDoubleSpinBox, QLineEdit, QTimeEdit,
+                             QDoubleSpinBox, QLabel, QLineEdit, QPushButton, QTimeEdit,
                              QGridLayout, QMessageBox, QScrollArea, QTableWidget, QToolButton, QWidget)
 
 from app.core import school
@@ -164,7 +164,41 @@ def test_student_form_uses_two_columns(qapp):
     assert dialog.form.columnCount() == 2
     assert dialog.form.rowCount() == (len(view.fields) + 1) // 2
     assert set(dialog.values()) == {field.name for field in view.fields}
+    enrollment_type = dialog.widgets["enrollment_type"]
+    assert enrollment_type.currentData() == "new"
+    assert [enrollment_type.itemText(i) for i in range(enrollment_type.count())] == [
+        "Nouvelle inscription", "Réinscription"]
     dialog.close()
+
+
+def test_students_class_filter_shows_effectifs_and_filters_rows(qapp):
+    ctx, services = make_env()
+    year = school.current_school_year()
+    class_one = services.classes.create({"name": "Petits", "school_year": year})
+    class_two = services.classes.create({"name": "Grands", "school_year": year})
+    services.students.create(
+        {"first_name": "Aina", "last_name": "Rabe", "birth_date": "2010-05-12",
+         "class_id": class_one})
+    services.students.create(
+        {"first_name": "Miora", "last_name": "Rabe", "birth_date": "2010-05-12",
+         "class_id": class_two})
+
+    view = students_view(services, ctx)
+    class_filter = view.findChild(QComboBox, "studentsClassFilter")
+    class_counts = view.findChild(QLabel, "studentsClassCounts")
+    filter_panel = view.findChild(QWidget, "filterControls")
+
+    assert class_filter.findData(class_one) >= 0
+    assert class_filter.findData(class_two) >= 0
+    assert filter_panel is not None
+    assert class_filter.parentWidget() is filter_panel
+    assert class_counts.parentWidget() is filter_panel
+    assert "Petits : 1" in class_counts.text()
+    assert "Grands : 1" in class_counts.text()
+
+    class_filter.setCurrentIndex(class_filter.findData(class_one))
+    assert view.model.rowCount() == 1
+    assert view.model.row_at(0)["first_name"] == "Aina"
 
 
 def test_attendance_form_uses_date_and_time_pickers(qapp):
@@ -326,6 +360,12 @@ def test_tuition_screen_uses_named_activity_fees(qapp):
     assert activity_fields == [
         "Calendrier (Ar)", "Classe verte (Ar)", "Enveloppe (Ar)",
         "Fête de fin d'année (Ar)", "Autre (Ar)"]
+    right_fields = {field.name: field.label for field in view.fees.fields
+                    if field.name.startswith("droit")}
+    assert right_fields == {
+        "droit_amount": "Droit nouvelle inscription (Ar)",
+        "droit_returning_amount": "Droit réinscription (Ar)",
+    }
 
 
 def test_payment_history_shows_gender_and_payment_status_without_view_action(qapp):
@@ -339,6 +379,46 @@ def test_payment_history_shows_gender_and_payment_status_without_view_action(qap
     assert columns["payment_status"] == "État du paiement"
     assert "cancelled" not in columns
     assert all(column[0] != "_actions" for column in view.history.display_columns)
+
+
+def test_payment_history_can_select_and_cancel_multiple_payments(qapp, monkeypatch):
+    ctx, services = make_env()
+    year = "2026-2027"
+    class_id = services.classes.create({"name": "Classe sélection paiements", "school_year": year})
+    services.fees.create({"class_id": class_id, "monthly_amount": 1000, "droit_amount": 1000})
+    payment_ids = []
+    for first_name, fee_code in (("Aina", "droit"), ("Miora", "september")):
+        student_id = services.students.create(
+            {"first_name": first_name, "last_name": "Rabe", "birth_date": "2010-05-12",
+             "class_id": class_id})
+        payment_id, _ = services.payments.record(
+            student_id, {"fee_code": fee_code, "amount": 500, "method": "cash"})
+        payment_ids.append(payment_id)
+
+    view = FeesView(services, ctx)
+    view.tabs.setCurrentWidget(view.history_tab)
+    selection = view.history.table.selectionModel()
+    selection.select(
+        view.history.model.index(0, 0),
+        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+    cancel_button = next(
+        button for button in view.history.selection_bar.findChildren(QPushButton)
+        if button.text() == "Annuler les paiements sélectionnés")
+    assert view.history.selected_rows()
+    assert len(view.history.selected_rows()) == 1
+    selection.select(
+        view.history.model.index(1, 0),
+        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+    assert len(view.history.selected_rows()) == 2
+    assert cancel_button.isEnabled()
+
+    monkeypatch.setattr(
+        "app.ui.fees_view.QInputDialog.getText",
+        lambda *_args, **_kwargs: ("Erreur de saisie", True))
+    cancel_button.click()
+
+    assert all(services.payments.receipt_data(payment_id)["cancelled"] == 1
+               for payment_id in payment_ids)
 
 
 def test_payment_history_dropdown_filters_by_class_and_school_year(qapp):

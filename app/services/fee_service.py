@@ -35,6 +35,19 @@ class FeeService(CrudService):
         for field in school.FEE_AMOUNT_FIELDS.values():
             clean[field] = V.integer(data, field, "Montant", minimum=0,
                                      maximum=school.MAX_AMOUNT) or 0
+        returning_amount = V.integer(
+            data, "droit_returning_amount", "Droit réinscription", minimum=0,
+            maximum=school.MAX_AMOUNT)
+        clean["droit_returning_amount"] = (
+            clean["droit_amount"] if returning_amount is None else returning_amount)
+        for fee_code, field in school.FEE_DUE_DATE_FIELDS.items():
+            amount = (clean["monthly_amount"] if fee_code in school.MONTHS_BY_FEE_CODE
+                      else max(clean["droit_amount"], clean["droit_returning_amount"])
+                      if fee_code == "droit"
+                      else clean[school.FEE_AMOUNT_FIELDS[fee_code]])
+            clean[field] = V.date_iso(
+                data, field, f"Date limite - {school.FEE_ITEM_LABELS[fee_code]}",
+                required=amount > 0)
         return clean
 
     def class_options(self):
@@ -103,7 +116,7 @@ class PaymentService(CrudService):
             params.append(school_year)
         st = self.db.one(
             "SELECT s.id, s.matricule, s.last_name, s.first_name, s.tuition_discount, "
-            "e.class_id, c.name AS class_name, e.school_year FROM students s "
+            "e.class_id, e.enrollment_type, c.name AS class_name, e.school_year FROM students s "
             "JOIN student_enrollments e ON e.student_id=s.id "
             "LEFT JOIN classes c ON c.id=e.class_id WHERE s.id=? "
             f"{year_filter}ORDER BY e.school_year DESC LIMIT 1", params)
@@ -127,7 +140,13 @@ class PaymentService(CrudService):
         for fee_code in school.FEE_ITEM_CODES:
             month = school.MONTHS_BY_FEE_CODE.get(fee_code)
             kind = "monthly" if month is not None else "registration"
-            due = monthly if month is not None else fee[school.FEE_AMOUNT_FIELDS[fee_code]]
+            if month is not None:
+                due = monthly
+            elif fee_code == "droit":
+                due = fee["droit_returning_amount"] if st["enrollment_type"] == "returning" \
+                    else fee["droit_amount"]
+            else:
+                due = fee[school.FEE_AMOUNT_FIELDS[fee_code]]
             got = paid.get(fee_code, 0)
             balance = max(0, due - got)
             status = ("Gratuit" if due == 0 else "Payé" if balance == 0 else "Partiel" if got else "Impayé")
@@ -163,6 +182,8 @@ class PaymentService(CrudService):
         amount = V.integer(data, "amount", "Montant", required=True, minimum=1, maximum=school.MAX_AMOUNT)
         method = V.choice(data, "method", "Mode de paiement", tuple(school.METHODS))
         reference = V.text(data, "reference", "Référence", required=False, max_len=60)
+        paid_at = V.date_iso(data, "paid_at", "Date de paiement", required=False)
+        paid_at = paid_at or date.today().isoformat()
         with self.db.transaction():
             st = self.statement(student_id, school_year)
             row = next(r for r in st["rows"] if r["fee_code"] == fee_code)
@@ -176,12 +197,13 @@ class PaymentService(CrudService):
             pid = self.repo.insert({"student_id": st["student"]["id"], "school_year": year, "kind": kind,
                                     "month": month, "fee_code": fee_code, "amount": amount, "method": method,
                                     "reference": reference, "received_by": user.id,
-                                    "paid_at": date.today().isoformat()})   # date locale, pas UTC
+                                    "paid_at": paid_at})
             receipt = f"R{year[:4]}-{pid:06d}"
             self.db.execute("UPDATE payments SET receipt_no = ? WHERE id = ?", (receipt, pid))
             log_event(self.ctx, "record", "payments", pid,
                       {"receipt": receipt, "student_id": st["student"]["id"], "school_year": year,
-                       "fee_code": fee_code, "amount": amount, "method": method})
+                       "fee_code": fee_code, "amount": amount, "method": method,
+                       "paid_at": paid_at})
         return pid, receipt
 
     def cancel(self, payment_id, reason):
@@ -200,6 +222,16 @@ class PaymentService(CrudService):
                 "cancelled_at = datetime('now','localtime') WHERE id = ?",
                 (reason, user.id, int(payment_id)))
             log_event(self.ctx, "cancel", "payments", int(payment_id), {"reason": reason})
+
+    def cancel_many(self, payment_ids, reason):
+        self.ctx.session.require("payments.cancel")
+        unique_ids = list(dict.fromkeys(payment_ids))
+        if not unique_ids:
+            raise ValidationError("Sélectionnez au moins un paiement à annuler.")
+        with self.db.transaction():
+            for payment_id in unique_ids:
+                self.cancel(payment_id, reason)
+        return len(unique_ids)
 
     def receipt_data(self, payment_id):
         self.ctx.session.require("payments.read")
@@ -230,9 +262,62 @@ class PaymentService(CrudService):
             f"{year_filter}ORDER BY c.name COLLATE NOCASE", params)]
         return years, classes
 
-    def _iter_arrears(self, class_id=None, school_year=None, month=None, today=None):
-        """Génère les impayés ligne à ligne : une école entière reste en mémoire
-        bornée (seule la page demandée est conservée), sans tout matérialiser."""
+    def arrears_fee_options(self, class_id=None, school_year=None, today=None):
+        self.ctx.session.require("payments.read")
+        today = today or date.today()
+        where, params = [], []
+        if class_id is not None:
+            class_id = V.integer({"class_id": class_id}, "class_id", "Classe", minimum=1)
+            where.append("c.id = ?")
+            params.append(class_id)
+        if school_year is not None:
+            school_year = V.school_year({"school_year": school_year}, "school_year")
+            where.append("c.school_year = ?")
+            params.append(school_year)
+        rows = self.db.all(
+            "SELECT f.* FROM class_tuition_fees f "
+            "JOIN classes c ON c.id=f.class_id AND c.school_year=f.school_year "
+            + (f"WHERE {' AND '.join(where)} " if where else ""),
+            params)
+        result = []
+        for code in school.FEE_ITEM_CODES:
+            deadlines = [row[school.FEE_DUE_DATE_FIELDS[code]] for row in rows]
+            expired = any(value and date.fromisoformat(value) < today for value in deadlines)
+            missing = any(not value for value in deadlines)
+            upcoming = bool(deadlines) and not expired
+            suffix = (" — Échéance à renseigner" if missing and not expired else
+                      " — Pas encore exigible" if upcoming else "")
+            result.append({
+                "fee_code": code,
+                "label": school.FEE_ITEM_LABELS[code] + suffix,
+                "enabled": expired,
+                "missing_deadline": missing,
+            })
+        return result
+
+    def missing_fee_deadlines(self):
+        self.ctx.session.require("payments.read")
+        missing = []
+        for row in self.db.all(
+                "SELECT f.*, c.name AS class_name, c.school_year FROM class_tuition_fees f "
+                "JOIN classes c ON c.id=f.class_id AND c.school_year=f.school_year"):
+            for code, deadline_field in school.FEE_DUE_DATE_FIELDS.items():
+                amount = (row["monthly_amount"] if code in school.MONTHS_BY_FEE_CODE else
+                          max(row["droit_amount"], row["droit_returning_amount"])
+                          if code == "droit" else row[school.FEE_AMOUNT_FIELDS[code]])
+                if amount > 0 and not row[deadline_field]:
+                    missing.append({
+                        "class_id": row["class_id"],
+                        "class_name": row["class_name"],
+                        "school_year": row["school_year"],
+                        "fee_code": code,
+                        "fee_label": school.FEE_ITEM_LABELS[code],
+                    })
+        return missing
+
+    def _iter_arrears(self, class_id=None, school_year=None, fee_code=None, today=None,
+                      month=None):
+        """Calcule les impayés à partir des échéances réellement configurées."""
         self.ctx.session.require("payments.read")
         today = today or date.today()
         if class_id is not None:
@@ -245,6 +330,10 @@ class PaymentService(CrudService):
             month = V.integer({"month": month}, "month", "Mois", minimum=1, maximum=12)
             if month not in school.SCHOOL_MONTHS:
                 raise ValidationError("Mois hors année scolaire (septembre à juin).")
+            fee_code = school.MONTH_FEE_CODES[month]
+        if fee_code is not None:
+            fee_code = V.choice(
+                {"fee_code": fee_code}, "fee_code", "Frais", school.FEE_ITEM_CODES)
 
         # La classe/année d'un élève se lit dans ses inscriptions (une par année),
         # pas dans students.class_id qui ne reflète que l'année courante.
@@ -259,9 +348,14 @@ class PaymentService(CrudService):
         students_sql = (
             "SELECT s.id AS student_id, s.matricule, s.last_name, s.first_name, s.gender, "
             "s.tuition_discount, c.id AS class_id, c.name AS class_name, c.school_year, "
-            "f.monthly_amount, f.droit_amount, f.photocopy_amount, f.uniform_amount, "
+            "f.monthly_amount, "
+            "CASE WHEN e.enrollment_type = 'returning' "
+            "THEN f.droit_returning_amount ELSE f.droit_amount END AS droit_due, "
+            "f.photocopy_amount, f.uniform_amount, "
             "f.activity_1_amount, f.activity_2_amount, f.activity_3_amount, "
-            "f.activity_4_amount, f.activity_5_amount "
+            "f.activity_4_amount, f.activity_5_amount, "
+            + ", ".join(f"f.{column}" for column in school.FEE_DUE_DATE_FIELDS.values())
+            + " "
             "FROM students s JOIN student_enrollments e ON e.student_id = s.id "
             "JOIN classes c ON c.id = e.class_id "
             "JOIN class_tuition_fees f ON f.class_id = c.id AND f.school_year = c.school_year "
@@ -289,13 +383,11 @@ class PaymentService(CrudService):
             (payment["student_id"], payment["school_year"], payment["fee_code"]): payment["paid"]
             for payment in self.db.all(payments_sql, payment_params)}
 
-        current_start = int(school.current_school_year(today)[:4])
-        elapsed = school.months_elapsed(today)
-        school_month_index = {
-            school_month: index for index, school_month in enumerate(school.SCHOOL_MONTHS, start=1)}
         fixed_fee_codes = (*school.CORE_FEE_CODES, *school.ACTIVITY_FEE_CODES)
 
-        def append_arrear(student, fee_code, due, due_month):
+        def append_arrear(student, fee_code, due, due_month, due_date):
+            if not due_date or date.fromisoformat(due_date) >= today:
+                return None
             paid = paid_by_student.get(
                 (student["student_id"], student["school_year"], fee_code), 0)
             balance = max(0, due - paid)
@@ -311,6 +403,7 @@ class PaymentService(CrudService):
                 "class_name": student["class_name"],
                 "school_year": student["school_year"],
                 "fee_code": fee_code,
+                "due_date": due_date,
                 "fee_label": (f"Écolage - {school.MONTH_NAMES[due_month]}" if due_month
                               else school.FEE_ITEM_LABELS[fee_code]),
                 "month": due_month,
@@ -324,31 +417,37 @@ class PaymentService(CrudService):
             try:
                 while batch := cursor.fetchmany(1000):
                     for student in batch:
-                        class_start = int(student["school_year"][:4])
-                        if class_start < current_start:
-                            months_due = len(school.SCHOOL_MONTHS)
-                        elif class_start == current_start:
-                            months_due = elapsed
-                        else:
-                            months_due = 0
-                        if month is None and class_start <= current_start:
-                            for fee_code in fixed_fee_codes:
-                                row = append_arrear(
-                                    student, fee_code, student[school.FEE_AMOUNT_FIELDS[fee_code]],
-                                    None)
-                                if row is not None:
-                                    yield row
-                        if month is None:
-                            candidate_months = school.SCHOOL_MONTHS[:months_due]
-                        elif school_month_index[month] <= months_due:
-                            candidate_months = (month,)
-                        else:
-                            candidate_months = ()
-                        for due_month in candidate_months:
-                            fee_code = school.MONTH_FEE_CODES[due_month]
-                            due = school.net_monthly(
+                        amounts = {
+                            code: (school.net_monthly(
                                 student["monthly_amount"], student["tuition_discount"])
-                            row = append_arrear(student, fee_code, due, due_month)
+                                if code in school.MONTHS_BY_FEE_CODE else
+                                student["droit_due"] if code == "droit" else
+                                student[school.FEE_AMOUNT_FIELDS[code]])
+                            for code in school.FEE_ITEM_CODES
+                        }
+                        deadlines = {
+                            code: student[school.FEE_DUE_DATE_FIELDS[code]]
+                            for code in school.FEE_ITEM_CODES
+                        }
+                        selected_deadline = deadlines.get(fee_code) if fee_code else None
+                        if fee_code and fee_code not in school.MONTHS_BY_FEE_CODE:
+                            candidate_codes = (fee_code,)
+                        elif fee_code:
+                            candidate_codes = school.FEE_ITEM_CODES
+                        else:
+                            candidate_codes = school.FEE_ITEM_CODES
+                        for code in candidate_codes:
+                            deadline = deadlines[code]
+                            if fee_code in school.MONTHS_BY_FEE_CODE:
+                                if not selected_deadline or not deadline or deadline > selected_deadline:
+                                    continue
+                            elif fee_code is None:
+                                pass
+                            elif code != fee_code:
+                                continue
+                            due_month = school.MONTHS_BY_FEE_CODE.get(code)
+                            row = append_arrear(
+                                student, code, amounts[code], due_month, deadline)
                             if row is not None:
                                 yield row
             finally:
@@ -358,14 +457,15 @@ class PaymentService(CrudService):
 
     @staticmethod
     def _arrears_sort_key(row):
-        return (-row["balance"], row["class_name"].casefold(), row["last_name"].casefold(),
+        return (row["due_date"], row["class_name"].casefold(), row["last_name"].casefold(),
                 row["first_name"].casefold(), row["student_id"], row["fee_code"])
 
-    def arrears(self, class_id=None, school_year=None, month=None, today=None):
-        return sorted(self._iter_arrears(class_id, school_year, month, today),
+    def arrears(self, class_id=None, school_year=None, fee_code=None, today=None, month=None):
+        return sorted(self._iter_arrears(class_id, school_year, fee_code, today, month),
                       key=self._arrears_sort_key)
 
-    def arrears_page(self, class_id=None, school_year=None, month=None, today=None,
+    def arrears_page(self, class_id=None, school_year=None, fee_code=None, today=None,
+                     month=None,
                      page=0, size=config.PAGE_SIZE):
         page, size = normalize_pagination(page, size)
         unique_students = set()
@@ -374,7 +474,7 @@ class PaymentService(CrudService):
 
         def count_rows():
             nonlocal total, total_balance
-            for row in self._iter_arrears(class_id, school_year, month, today):
+            for row in self._iter_arrears(class_id, school_year, fee_code, today, month):
                 total += 1
                 total_balance += row["balance"]
                 unique_students.add(row["student_id"])

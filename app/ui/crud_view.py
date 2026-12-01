@@ -12,7 +12,8 @@ from app.ui.utils import ask_confirmation, handle_error
 class CrudView(QWidget):
     def __init__(self, service, columns, fields, ctx, *, noun="élément", read_only=False,
                  extra_actions=(), show_row_actions=True, page_loader=None,
-                 dialog_factory=FormDialog, top_controls=(), on_change=None):
+                 dialog_factory=FormDialog, top_controls=(), filter_controls=(),
+                 filter_summary=None, selection_actions=(), on_change=None):
         super().__init__()
         self.service, self.columns, self.fields, self.ctx, self.noun = service, columns, fields, ctx, noun
         self.read_only = read_only
@@ -21,6 +22,11 @@ class CrudView(QWidget):
         self.dialog_factory = dialog_factory
         self.on_change = on_change
         self.sort_key, self.desc, self.page_no = None, service.default_desc, 0
+        s = ctx.session
+        can_delete = not read_only and s.can(service.delete_perm)
+        self.selection_actions = [(label, callback) for label, callback, perm in selection_actions
+                                  if s.can(perm)]
+        self.multi_select = can_delete or bool(self.selection_actions)
         self.display_columns = list(columns)
         if show_row_actions:
             self.display_columns.append(("_actions", "Actions"))
@@ -54,13 +60,14 @@ class CrudView(QWidget):
         header.setSortIndicatorShown(True)
         header.sectionClicked.connect(self._on_sort)
         self.table.doubleClicked.connect(lambda _i: self.view_item())
+        if self.multi_select:
+            self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
 
         top = QHBoxLayout()
         top.setSpacing(8)
         top.addWidget(self.search, 1)
         for control in top_controls:
             top.addWidget(control)
-        s = ctx.session
         can_write = not read_only and s.can(service.write_perm)
         if can_write:
             b = QPushButton("＋ Ajouter")
@@ -73,6 +80,58 @@ class CrudView(QWidget):
                 b.setObjectName("secondaryButton")
                 b.clicked.connect(lambda _checked=False, cb=callback: self._run(cb))
                 top.addWidget(b)
+
+        self.selection_bar = None
+        if self.multi_select:
+            self.selection_bar = QWidget(self)
+            self.selection_bar.setObjectName("selectionActions")
+            selection_layout = QHBoxLayout(self.selection_bar)
+            selection_layout.setContentsMargins(0, 0, 0, 0)
+            self.selection_info = QLabel("Aucune ligne sélectionnée")
+            self.selection_info.setObjectName("selectionInfo")
+            selection_layout.addWidget(self.selection_info, 1)
+            self.select_all_btn = QPushButton("Tout sélectionner")
+            self.select_all_btn.setObjectName("secondaryButton")
+            self.select_all_btn.clicked.connect(self._select_all_rows)
+            selection_layout.addWidget(self.select_all_btn)
+            self.clear_selection_btn = QPushButton("Effacer la sélection")
+            self.clear_selection_btn.setObjectName("secondaryButton")
+            self.clear_selection_btn.clicked.connect(self.table.clearSelection)
+            selection_layout.addWidget(self.clear_selection_btn)
+            self.delete_selected_btn = None
+            if can_delete:
+                self.delete_selected_btn = QPushButton("Supprimer la sélection")
+                self.delete_selected_btn.setObjectName("rowDeleteBtn")
+                self.delete_selected_btn.clicked.connect(self._delete_selected)
+                self.delete_selected_btn.setEnabled(False)
+                selection_layout.addWidget(self.delete_selected_btn)
+            self.selection_action_buttons = []
+            for label, callback in self.selection_actions:
+                button = QPushButton(label)
+                button.setObjectName("secondaryButton")
+                button.clicked.connect(
+                    lambda _checked=False, cb=callback: self._run_selected(cb))
+                button.setEnabled(False)
+                selection_layout.addWidget(button)
+                self.selection_action_buttons.append(button)
+            self.table.selectionModel().selectionChanged.connect(self._selection_changed)
+
+        filters = None
+        if filter_controls or filter_summary is not None:
+            filters = QWidget(self)
+            filters.setObjectName("filterControls")
+            filters_layout = QVBoxLayout(filters)
+            filters_layout.setContentsMargins(0, 0, 0, 0)
+            filters_layout.setSpacing(6)
+            if filter_controls:
+                filter_row = QHBoxLayout()
+                filter_row.setSpacing(8)
+                for control in filter_controls:
+                    filter_row.addWidget(control)
+                filter_row.addStretch(1)
+                filters_layout.addLayout(filter_row)
+            if filter_summary is not None:
+                filters_layout.addWidget(filter_summary)
 
         self.prev_btn, self.next_btn = QPushButton("Précédent"), QPushButton("Suivant")
         for button in (self.prev_btn, self.next_btn):
@@ -91,6 +150,10 @@ class CrudView(QWidget):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(12)
         layout.addLayout(top)
+        if filters is not None:
+            layout.addWidget(filters)
+        if self.selection_bar is not None:
+            layout.addWidget(self.selection_bar)
         layout.addWidget(self.table, 1)
         layout.addLayout(bottom)
 
@@ -111,6 +174,8 @@ class CrudView(QWidget):
         self.info.setText(f"{page.total} résultat(s) - page {page.page + 1} / {page.pages}")
         self.prev_btn.setEnabled(page.page > 0)
         self.next_btn.setEnabled(page.page + 1 < page.pages)
+        if self.multi_select:
+            self._selection_changed()
         self._install_row_actions()
 
     def notify_changed(self):
@@ -186,6 +251,51 @@ class CrudView(QWidget):
             QMessageBox.information(self, "Sélection", f"Sélectionnez d'abord un {self.noun}.")
             return None
         return row["id"]
+
+    def selected_rows(self):
+        row_indexes = sorted({index.row() for index in self.table.selectionModel().selectedRows()})
+        return [row for index in row_indexes if (row := self.model.row_at(index)) is not None]
+
+    def _selection_changed(self, *_args):
+        rows = self.selected_rows()
+        count = len(rows)
+        self.selection_info.setText(
+            f"{count} ligne(s) sélectionnée(s)" if count else "Aucune ligne sélectionnée")
+        self.clear_selection_btn.setEnabled(count > 0)
+        self.select_all_btn.setEnabled(self.model.rowCount() > 0 and
+                                       count < self.model.rowCount())
+        if self.delete_selected_btn is not None:
+            self.delete_selected_btn.setEnabled(count > 0)
+        for button in self.selection_action_buttons:
+            button.setEnabled(count > 0)
+
+    def _select_all_rows(self):
+        selection = self.table.selectionModel()
+        for row_idx in range(self.model.rowCount()):
+            selection.select(
+                self.model.index(row_idx, 0),
+                selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
+
+    def _delete_selected(self):
+        rows = self.selected_rows()
+        if not rows:
+            return
+        count = len(rows)
+        noun = self.noun if count == 1 else f"{self.noun}s"
+        if not ask_confirmation(
+                self, "Confirmation",
+                f"Supprimer définitivement les {count} {noun} sélectionné(s) ?"):
+            return
+        try:
+            self.service.delete_many(row["id"] for row in rows)
+            self.notify_changed()
+        except Exception as e:
+            handle_error(self, e)
+
+    def _run_selected(self, callback):
+        rows = self.selected_rows()
+        if rows:
+            self._run(lambda _view: callback(self, rows))
 
     def _run(self, callback):
         try:

@@ -8,6 +8,9 @@ def _fee_due_cases():
         month = school.MONTHS_BY_FEE_CODE.get(fee_code)
         if month is not None:
             amount = "CAST(f.monthly_amount * (100 - s.tuition_discount) / 100 AS INTEGER)"
+        elif fee_code == "droit":
+            amount = ("CASE WHEN e.enrollment_type = 'returning' "
+                      "THEN f.droit_returning_amount ELSE f.droit_amount END")
         else:
             amount = f"f.{school.FEE_AMOUNT_FIELDS[fee_code]}"
         cases.append(f"WHEN '{fee_code}' THEN {amount}")
@@ -16,9 +19,11 @@ def _fee_due_cases():
 
 class TuitionFeeRepository(BaseRepository):
     table = "class_tuition_fees"
-    columns = ("class_id", "school_year", "monthly_amount", "droit_amount", "photocopy_amount",
-               "uniform_amount", "activity_1_amount", "activity_2_amount", "activity_3_amount",
-               "activity_4_amount", "activity_5_amount")
+    columns = ("class_id", "school_year", "monthly_amount", "droit_amount",
+               "droit_returning_amount", "photocopy_amount", "uniform_amount",
+               "activity_1_amount", "activity_2_amount", "activity_3_amount",
+               "activity_4_amount", "activity_5_amount",
+               *school.FEE_DUE_DATE_FIELDS.values())
     extra_cols = ", c.name AS class_name"
     joins = "JOIN classes c ON c.id = t.class_id"
     search_fields = ("c.name", "t.school_year")
@@ -57,7 +62,8 @@ class PaymentRepository(BaseRepository):
              "LEFT JOIN classes c ON c.id=COALESCE(e.class_id,s.class_id) "
              "LEFT JOIN class_tuition_fees f ON f.class_id=COALESCE(e.class_id,s.class_id) "
              "AND f.school_year=t.school_year")
-    search_fields = ("t.receipt_no",)
+    search_fields = ("t.receipt_no", "s.last_name", "s.first_name", "s.matricule", "c.name")
+    search_word_fields = ("s.first_name",)
     sort_fields = {"class_name": "c.name", "school_year": "t.school_year",
                    "receipt_no": "t.receipt_no", "paid_at": "t.paid_at", "amount": "t.amount"}
     default_sort = "t.id"

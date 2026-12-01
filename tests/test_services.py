@@ -2,7 +2,7 @@ import os
 import sqlite3
 import stat
 import time
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -23,6 +23,39 @@ def test_create_student_autogenerates_matricule(env):
     assert row["matricule"].startswith("E") and row["status"] == "active"
 
 
+def test_delete_many_is_atomic_and_removes_selected_entities(env):
+    _, svc = env
+    first = svc.classes.create({"name": "Classe multi A", "school_year": "2026-2027"})
+    second = svc.classes.create({"name": "Classe multi B", "school_year": "2026-2027"})
+
+    assert svc.classes.delete_many([first, second, first]) == 2
+    assert svc.classes.repo.get(first) is None
+    assert svc.classes.repo.get(second) is None
+
+
+def test_student_class_filter_and_counts_follow_search(env):
+    _, svc = env
+    year = school.current_school_year()
+    class_one = svc.classes.create({"name": "Petits", "school_year": year})
+    class_two = svc.classes.create({"name": "Grands", "school_year": year})
+    svc.students.create({**VALID, "first_name": "Aina", "class_id": class_one})
+    svc.students.create({**VALID, "first_name": "Miora", "class_id": class_one})
+    svc.students.create({**VALID, "first_name": "Soa", "class_id": class_two})
+
+    counts = {row["name"]: row["student_count"]
+              for row in svc.students.class_student_counts()}
+    assert counts == {"Grands": 1, "Petits": 2}
+    filtered_counts = {row["name"]: row["student_count"]
+                       for row in svc.students.class_student_counts("Miora")}
+    assert filtered_counts == {"Grands": 0, "Petits": 1}
+
+    page = svc.students.page(class_id=class_one)
+    assert page.total == 2
+    assert {row["first_name"] for row in page.rows} == {"Aina", "Miora"}
+    assert svc.students.page("Miora", class_id=class_one).total == 1
+    assert svc.students.page(class_id=class_two).total == 1
+
+
 def test_student_minimum_age_allows_four_months_but_not_three(env, monkeypatch):
     _, svc = env
 
@@ -41,7 +74,7 @@ def test_student_minimum_age_allows_four_months_but_not_three(env, monkeypatch):
 
 def test_student_schema_and_legacy_contact_privacy(env):
     ctx, svc = env
-    assert ctx.db.one("PRAGMA user_version")[0] == 15
+    assert ctx.db.one("PRAGMA user_version")[0] == 16
     class_columns = {row["name"] for row in ctx.db.all("PRAGMA table_info(classes)")}
     assert "level" not in class_columns
     assert ctx.db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='tuition_fees'") is None
@@ -104,7 +137,7 @@ def test_migration_from_existing_database_preserves_student_data():
             None, None, None, 0)
         teacher = db.one("SELECT position FROM teachers WHERE employee_no='ENS001'")
         assert teacher["position"] == "Enseignante"
-        assert db.one("PRAGMA user_version")[0] == 15
+        assert db.one("PRAGMA user_version")[0] == 16
         class_columns = {row["name"] for row in db.all("PRAGMA table_info(classes)")}
         assert "level" not in class_columns
     finally:
@@ -128,7 +161,7 @@ def test_salary_migration_preserves_existing_monthly_rates():
         salary = db.one(
             "SELECT monthly_amount, pay_type, hourly_rate FROM employee_salaries WHERE employee_id=1")
         assert tuple(salary) == (350000, "monthly", 0)
-        assert db.one("PRAGMA user_version")[0] == 15
+        assert db.one("PRAGMA user_version")[0] == 16
     finally:
         db.close()
 
@@ -144,9 +177,46 @@ def test_arrears_index_migration_from_existing_database():
         assert db.one("PRAGMA user_version")[0] == 10
         migrate(db)
 
-        assert db.one("PRAGMA user_version")[0] == 15
+        assert db.one("PRAGMA user_version")[0] == 16
         assert db.one(
             "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_payments_arrears'")
+    finally:
+        db.close()
+
+
+def test_registration_rate_migration_preserves_existing_tariffs():
+    db = Database()
+    try:
+        for version, sql in MIGRATIONS:
+            if version == 16:
+                break
+            db.conn.executescript(f"BEGIN;\n{sql}\nPRAGMA user_version={version};\nCOMMIT;")
+        for name, year in (("Classe ancienne", "2024-2025"),
+                           ("Classe récente", "2025-2026")):
+            class_id = db.execute(
+                "INSERT INTO classes (name, school_year) VALUES (?,?)", (name, year)).lastrowid
+            db.execute(
+                "INSERT INTO class_tuition_fees (class_id, school_year, droit_amount) "
+                "VALUES (?,?,700)", (class_id, year))
+        student_id = db.execute(
+            "INSERT INTO students (matricule, first_name, last_name, birth_date) "
+            "VALUES ('MIG001','Aina','Rabe','2010-05-12')").lastrowid
+        db.execute(
+            "INSERT INTO student_enrollments (student_id, school_year, class_id) "
+            "VALUES (?, '2024-2025', 1)", (student_id,))
+        db.execute(
+            "INSERT INTO student_enrollments (student_id, school_year, class_id) "
+            "VALUES (?, '2025-2026', 2)", (student_id,))
+
+        migrate(db)
+
+        assert db.one("PRAGMA user_version")[0] == 16
+        assert [row["enrollment_type"] for row in db.all(
+            "SELECT enrollment_type FROM student_enrollments ORDER BY school_year")] == [
+                "new", "returning"]
+        assert [row["droit_returning_amount"] for row in db.all(
+            "SELECT droit_returning_amount FROM class_tuition_fees ORDER BY school_year")] == [
+                700, 700]
     finally:
         db.close()
 
@@ -421,8 +491,15 @@ def test_cannot_remove_last_admin_or_self(env):
 
 def test_search_works_on_joined_columns(env):
     _, svc = env
-    class_id = svc.classes.create({"name": "CP", "school_year": "2026-2027"})
+    year = "2026-2027"
+    class_id = svc.classes.create({"name": "CP", "school_year": year})
     svc.fees.create({"class_id": class_id, "monthly_amount": 1000})
+    svc.students.select_school_year(year)
+    student_id = svc.students.create({
+        **VALID, "first_name": "Miora Aina Soa Lova", "class_id": class_id})
+    svc.payments.record(
+        student_id, {"fee_code": "september", "amount": 500, "method": "cash"},
+        school_year=year)
     employee_id = svc.teachers.create({
         "employee_no": "ENS001", "first_name": "Aina", "last_name": "Rakoto",
         "gender": "F", "birth_date": "1985-01-01", "hire_date": "2020-09-01"})
@@ -433,6 +510,13 @@ def test_search_works_on_joined_columns(env):
     assert svc.attendance.page(search="Rak").total == 1
     assert svc.salaries.page(search="Rak").total == 1
     assert svc.fees.page(search="CP").total == 1
+    assert svc.students.page(search="CP").total == 1
+    assert svc.students.page(search="Mio").total == 1
+    assert svc.students.page(search="Ain").total == 1
+    assert svc.students.page(search="Soa").total == 1
+    assert svc.students.page(search="Lov").total == 1
+    assert svc.payments.history_page(search="Lov", school_year=year).total == 1
+    assert svc.payments.history_page(search="CP", school_year=year).total == 1
     assert svc.attendance.page(search="introuvable").total == 0
 
 
@@ -589,9 +673,93 @@ def test_fees_and_payments(env):
     assert svc.payments.statement(student_id)["total_paid"] == 0
     with pytest.raises(sqlite3.IntegrityError, match="Paiement non modifiable"):
         ctx.db.execute("UPDATE payments SET amount = 500 WHERE id = ?", (payment_id,))
-
     svc.payments.record(student_id, {"fee_code": "photocopie", "amount": 200, "method": "cash"})
     assert svc.payments.statement(student_id)["rows"][1]["paid"] == 200
+
+
+def test_payment_can_be_recorded_with_its_actual_past_date(env):
+    _, svc = env
+    year = "2026-2027"
+    class_id = svc.classes.create({"name": "Classe date paiement", "school_year": year})
+    svc.students.select_school_year(year)
+    student_id = svc.students.create({**VALID, "class_id": class_id})
+    svc.fees.create({"class_id": class_id, "monthly_amount": 1000})
+    past_date = (date.today() - timedelta(days=10)).isoformat()
+
+    payment_id, _ = svc.payments.record(
+        student_id, {"fee_code": "september", "amount": 500, "method": "cash",
+                     "paid_at": past_date}, school_year=year)
+
+    assert svc.payments.receipt_data(payment_id)["paid_at"] == past_date
+    with pytest.raises(ValidationError, match="Date de paiement"):
+        svc.payments.record(
+            student_id, {"fee_code": "september", "amount": 500, "method": "cash",
+                         "paid_at": "date invalide"}, school_year=year)
+
+
+def test_cancel_many_is_atomic_and_keeps_each_cancellation_record(env):
+    _, svc = env
+    year = "2026-2027"
+    class_id = svc.classes.create({"name": "Classe annulation groupée", "school_year": year})
+    student_id = svc.students.create({**VALID, "class_id": class_id})
+    svc.fees.create({"class_id": class_id, "monthly_amount": 1000, "droit_amount": 1000})
+    first_id, _ = svc.payments.record(
+        student_id, {"fee_code": "droit", "amount": 500, "method": "cash"})
+    second_id, _ = svc.payments.record(
+        student_id, {"fee_code": "september", "amount": 500, "method": "cash"})
+
+    svc.payments.cancel(second_id, "Annulation préalable")
+    with pytest.raises(ValidationError, match="déjà annulé"):
+        svc.payments.cancel_many([first_id, second_id], "Erreur de saisie")
+    assert svc.payments.receipt_data(first_id)["cancelled"] == 0
+
+    assert svc.payments.cancel_many([first_id, first_id], "Erreur de saisie") == 1
+    assert svc.payments.receipt_data(first_id)["cancelled"] == 1
+    assert svc.payments.receipt_data(first_id)["cancel_reason"] == "Erreur de saisie"
+
+
+def test_registration_and_reregistration_use_different_class_rates(env):
+    _, svc = env
+    first_year, next_year = "2025-2026", "2026-2027"
+    first_class = svc.classes.create({"name": "Classe première", "school_year": first_year})
+    next_class = svc.classes.create({"name": "Classe suivante", "school_year": next_year})
+    svc.students.select_school_year(first_year)
+    student_id = svc.students.create({**VALID, "class_id": first_class})
+    svc.fees.create({"class_id": first_class, "monthly_amount": 0, "droit_amount": 900,
+                     "droit_returning_amount": 400})
+    assert svc.payments.statement(student_id)["rows"][0]["due"] == 900
+
+    svc.fees.create({"class_id": next_class, "monthly_amount": 0, "droit_amount": 1000,
+                     "droit_returning_amount": 500})
+    assert svc.students.default_enrollment_type(student_id, next_year) == "returning"
+    svc.students.enroll_existing(student_id, next_class, next_year)
+    svc.students.select_school_year(next_year)
+    statement = svc.payments.statement(student_id)
+    assert statement["student"]["enrollment_type"] == "returning"
+    assert statement["rows"][0]["due"] == 500
+
+    payment_id, _ = svc.payments.record(
+        student_id, {"fee_code": "droit", "amount": 500, "method": "cash"})
+    assert svc.payments.page().rows[0]["payment_status"] == "Payé totalement"
+    assert svc.payments.receipt_data(payment_id)["amount"] == 500
+
+
+def test_registration_type_can_be_selected_and_is_used_for_arrears(env):
+    _, svc = env
+    year = "2026-2027"
+    class_id = svc.classes.create({"name": "Classe choix droit", "school_year": year})
+    svc.students.select_school_year(year)
+    student_id = svc.students.create({
+        **VALID, "class_id": class_id, "enrollment_type": "returning"})
+    svc.fees.create({"class_id": class_id, "monthly_amount": 0, "droit_amount": 800,
+                     "droit_returning_amount": 300})
+
+    assert svc.payments.statement(student_id)["rows"][0]["due"] == 300
+    arrears = svc.payments.arrears(class_id=class_id, school_year=year,
+                                  today=date(2026, 10, 15))
+    right_arrear = next(row for row in arrears if row["fee_code"] == "droit")
+    assert right_arrear["due"] == 300
+    assert right_arrear["balance"] == 300
 
 
 def test_payment_history_reports_gender_and_settlement_state(env):
@@ -889,6 +1057,24 @@ def test_csv_import_export_and_formula_injection(env, tmp_path):
     assert all(phone in exported for phone in ("0341234567", "0321234567", "0331234567"))
     assert all(profession in exported for profession in (
         "Enseignant", "Agriculteur", "Commerçante"))
+
+
+def test_csv_import_accepts_single_digit_student_matricules(env, tmp_path):
+    ctx, svc = env
+    path = tmp_path / "matricules.csv"
+    path.write_text(
+        "matricule,first_name,last_name,birth_date\n"
+        "2,Aina,Rabe,2010-01-01\n"
+        "3,Miora,Rakoto,2010-02-01\n",
+        encoding="utf-8")
+
+    report = svc.students.import_csv(path)
+
+    assert report.inserted == 2
+    assert report.duplicates == 0
+    assert report.errors == []
+    assert [row["matricule"] for row in ctx.db.all(
+        "SELECT matricule FROM students ORDER BY matricule")] == ["2", "3"]
 
 
 def test_backups_are_private_and_use_unique_names(env, tmp_path, monkeypatch):

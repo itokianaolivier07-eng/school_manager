@@ -66,6 +66,12 @@ def students_view(sv, ctx, on_change=None):
     years.addItems(sv.students.school_year_options())
     sv.students.select_school_year(years.currentText())
     year_filter = QLabel("Année scolaire")
+    classes = QComboBox()
+    classes.setObjectName("studentsClassFilter")
+    class_filter = QLabel("Classe")
+    class_counts = QLabel()
+    class_counts.setObjectName("studentsClassCounts")
+    class_counts.setWordWrap(True)
 
     columns = [("matricule", "Matricule"), ("last_name", "Nom"), ("first_name", "Prénom"),
                ("birth_date", "Naissance"), ("class_name", "Classe"), ("status", "Statut", LABELS["status"])]
@@ -87,6 +93,8 @@ def students_view(sv, ctx, on_change=None):
               Field("address", "Adresse", max_len=200),
               Field("class_id", "Classe", "combo",
                     choices=lambda: sv.classes.repo.options_for_year(sv.students.school_year)),
+              Field("enrollment_type", "Type d'inscription", "combo", required=True, choices=lambda: [
+                  (label, value) for value, label in school.ENROLLMENT_TYPES.items()]),
               Field("status", "Statut", "combo", required=True, choices=STATUS)]
 
     def import_csv(view):
@@ -121,7 +129,17 @@ def students_view(sv, ctx, on_change=None):
         if selected is None:
             return
         _, class_id, school_year = selected
-        sv.students.enroll_existing(student_id, class_id, school_year)
+        default_type = sv.students.default_enrollment_type(student_id, school_year)
+        type_labels = list(school.ENROLLMENT_TYPES.values())
+        type_values = list(school.ENROLLMENT_TYPES)
+        type_label, ok = QInputDialog.getItem(
+            view, "Type d'inscription", "Droit à appliquer :",
+            type_labels, type_values.index(default_type), False)
+        if not ok:
+            return
+        enrollment_type = next(
+            key for key, value in school.ENROLLMENT_TYPES.items() if value == type_label)
+        sv.students.enroll_existing(student_id, class_id, school_year, enrollment_type)
         view.notify_changed()
 
     def unenroll_selected(view):
@@ -133,15 +151,32 @@ def students_view(sv, ctx, on_change=None):
             sv.students.unenroll(student_id, sv.students.school_year)
             view.notify_changed()
 
-    view = CrudView(sv.students, columns, fields, ctx, noun="élève", top_controls=[
-        year_filter, years], extra_actions=[
+    view = CrudView(sv.students, columns, fields, ctx, noun="élève", filter_controls=[
+        year_filter, years, class_filter, classes], filter_summary=class_counts, extra_actions=[
         ("Réinscrire l'élève sélectionné", enroll_selected, "students.write"),
         ("Retirer de cette année", unenroll_selected, "students.write"),
         ("Importer CSV", import_csv, "students.import"),
         ("Exporter CSV", export_csv, "students.export")],
+        page_loader=lambda search, sort, desc, page: sv.students.page(
+            search, sort, desc, page, class_id=classes.currentData()),
         dialog_factory=lambda title, dialog_fields, initial, parent, readonly=False: FormDialog(
             title, dialog_fields, initial, parent, readonly=readonly, columns=2),
         on_change=on_change)
+
+    def refresh_class_filters(search=""):
+        counts = sv.students.class_student_counts(search)
+        selected = classes.currentData()
+        blocker = QSignalBlocker(classes)
+        classes.clear()
+        classes.addItem("Toutes les classes", None)
+        for row in counts:
+            classes.addItem(f"{row['name']} ({row['student_count']})", row["id"])
+        index = classes.findData(selected)
+        classes.setCurrentIndex(index if index >= 0 else 0)
+        del blocker
+        class_counts.setText(
+            "Effectifs par classe : " + (" · ".join(
+                f"{row['name']} : {row['student_count']}" for row in counts) or "aucune classe"))
 
     def refresh_filters():
         selected = _sync_year_filter(
@@ -149,18 +184,26 @@ def students_view(sv, ctx, on_change=None):
         if selected != sv.students.school_year:
             view.page_no = 0
         sv.students.select_school_year(selected)
+        refresh_class_filters(view.search.text())
 
     def select_year(value):
         sv.students.select_school_year(value)
         view.page_no = 0
+        refresh_class_filters(view.search.text())
         if on_change:
             on_change()
         else:
-            view.page_no = 0
             view.refresh()
+
+    def select_class(_index):
+        view.page_no = 0
+        view.refresh()
 
     view.refresh_filters = refresh_filters
     years.currentTextChanged.connect(select_year)
+    classes.currentIndexChanged.connect(select_class)
+    view.timer.timeout.connect(lambda: refresh_class_filters(view.search.text()))
+    refresh_class_filters(view.search.text())
     return view
 
 

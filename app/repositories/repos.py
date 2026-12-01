@@ -10,7 +10,8 @@ class StudentRepository(BaseRepository):
     extra_cols = ", c.name AS class_name, e.school_year AS school_year"
     joins = ("JOIN student_enrollments e ON e.student_id = t.id "
              "LEFT JOIN classes c ON c.id = e.class_id")
-    search_fields = ("t.last_name", "t.first_name", "t.matricule")
+    search_fields = ("t.last_name", "t.first_name", "t.matricule", "c.name")
+    search_word_fields = ("t.first_name",)
     sort_fields = {"last_name": "t.last_name", "first_name": "t.first_name",
                    "matricule": "t.matricule", "birth_date": "t.birth_date",
                    "class_name": "c.name", "status": "t.status"}
@@ -21,29 +22,49 @@ class StudentRepository(BaseRepository):
                 "t.tutor_name, t.father_name, t.mother_name, t.tuition_discount, t.address, "
                 "t.tutor_phone, t.father_phone, t.mother_phone, "
                 "t.tutor_profession, t.father_profession, t.mother_profession, "
-                "e.class_id, e.school_year, t.status, "
+                "e.class_id, e.school_year, e.enrollment_type, t.status, "
                 "t.created_at, t.updated_at" + self.extra_cols +
                 f" FROM {self.table} t {self.joins}")
 
-    def page_for_year(self, school_year, search="", sort=None, desc=False, limit=100, offset=0):
+    def page_for_year(self, school_year, search="", sort=None, desc=False, limit=100, offset=0,
+                      class_id=None):
         where, params = self._where(search)
         conditions = [where[7:]] if where else []
         conditions.append("e.school_year = ?")
         params.append(school_year)
+        if class_id is not None:
+            conditions.append("e.class_id = ?")
+            params.append(class_id)
         expr = self.sort_fields.get(sort, self.default_sort)
         direction = "DESC" if desc else "ASC"
         sql = (f"{self._select()} WHERE {' AND '.join(conditions)} "
                f"ORDER BY {expr} {direction}, t.id {direction} LIMIT ? OFFSET ?")
         return self.db.all(sql, [*params, int(limit), int(offset)])
 
-    def count_for_year(self, school_year, search=""):
+    def count_for_year(self, school_year, search="", class_id=None):
         where, params = self._where(search)
         conditions = [where[7:]] if where else []
         conditions.append("e.school_year = ?")
         params.append(school_year)
+        if class_id is not None:
+            conditions.append("e.class_id = ?")
+            params.append(class_id)
         return self.db.one(
             f"SELECT COUNT(*) AS n FROM students t {self.joins} "
             f"WHERE {' AND '.join(conditions)}", params)["n"]
+
+    def class_student_counts(self, school_year, search=""):
+        where, params = self._where(search)
+        search_condition = where[7:] if where else "1=1"
+        return self.db.all(
+            "SELECT c.id, c.name, COUNT(DISTINCT t.id) AS student_count "
+            "FROM classes c "
+            "LEFT JOIN student_enrollments e "
+            "ON e.class_id = c.id AND e.school_year = ? "
+            f"LEFT JOIN students t ON t.id = e.student_id AND ({search_condition}) "
+            "WHERE c.school_year = ? "
+            "GROUP BY c.id, c.name ORDER BY c.name",
+            [school_year, *params, school_year])
 
     def get_for_year(self, id_, school_year):
         return self.db.one(
@@ -64,7 +85,8 @@ class StudentRepository(BaseRepository):
             "t.tutor_phone, t.father_phone, t.mother_phone, "
             "t.tutor_profession, t.father_profession, t.mother_profession, "
             "t.status, t.created_at, t.updated_at, "
-            "e.school_year, COALESCE(e.class_id, t.class_id) AS class_id, c.name AS class_name "
+            "e.school_year, e.enrollment_type, "
+            "COALESCE(e.class_id, t.class_id) AS class_id, c.name AS class_name "
             "FROM students t "
             "LEFT JOIN student_enrollments e ON e.student_id=t.id "
             "LEFT JOIN classes c ON c.id=COALESCE(e.class_id,t.class_id) "
@@ -74,10 +96,11 @@ class StudentRepository(BaseRepository):
         return [r["school_year"] for r in self.db.all(
             "SELECT DISTINCT school_year FROM student_enrollments ORDER BY school_year DESC")]
 
-    def enroll(self, student_id, class_id, school_year):
+    def enroll(self, student_id, class_id, school_year, enrollment_type="new"):
         self.db.execute(
-            "INSERT INTO student_enrollments(student_id, school_year, class_id) VALUES(?,?,?)",
-            (student_id, school_year, class_id))
+            "INSERT INTO student_enrollments"
+            "(student_id, school_year, class_id, enrollment_type) VALUES(?,?,?,?)",
+            (student_id, school_year, class_id, enrollment_type))
 
 
 class TeacherRepository(BaseRepository):
@@ -85,6 +108,7 @@ class TeacherRepository(BaseRepository):
     columns = ("employee_no", "first_name", "last_name", "gender", "birth_date", "birth_place",
                "phone", "address", "position", "hire_date")
     search_fields = ("t.last_name", "t.first_name", "t.employee_no")
+    search_word_fields = ("t.first_name",)
     sort_fields = {"last_name": "t.last_name", "first_name": "t.first_name",
                    "employee_no": "t.employee_no", "position": "t.position",
                    "hire_date": "t.hire_date"}
@@ -191,6 +215,7 @@ class AttendanceRepository(BaseRepository):
                   " e.employee_no, e.last_name, e.first_name")
     joins = "LEFT JOIN teachers e ON e.id = t.employee_id"
     search_fields = ("e.last_name", "e.first_name", "e.employee_no", "t.attendance_date")
+    search_word_fields = ("e.first_name",)
     sort_fields = {"attendance_date": "t.attendance_date", "employee_label": "e.last_name",
                    "status": "t.status", "arrival_time": "t.arrival_time"}
     default_sort = "t.attendance_date"
@@ -207,6 +232,7 @@ class SalaryRepository(BaseRepository):
                   "THEN t.hourly_rate ELSE t.monthly_amount END AS base_amount")
     joins = "LEFT JOIN teachers e ON e.id = t.employee_id"
     search_fields = ("e.last_name", "e.first_name", "e.employee_no")
+    search_word_fields = ("e.first_name",)
     sort_fields = {"employee_label": "e.last_name", "base_amount": "base_amount",
                    "updated_at": "t.updated_at"}
     default_sort = "e.last_name"
@@ -224,6 +250,7 @@ class SalaryDisbursementRepository(BaseRepository):
                   "e.position")
     joins = "JOIN teachers e ON e.id = t.employee_id"
     search_fields = ("e.employee_no", "e.last_name", "e.first_name", "t.title")
+    search_word_fields = ("e.first_name",)
     sort_fields = {"employee_no": "e.employee_no", "employee_name": "e.last_name",
                    "title": "t.title", "payout_date": "t.payout_date",
                    "school_year": "t.school_year", "amount": "t.amount"}

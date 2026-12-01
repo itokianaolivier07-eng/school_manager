@@ -116,3 +116,13 @@ class CrudService:
                 raise NotFoundError("Élément introuvable.")
             log_event(self.ctx, "delete", self.entity, id_,
                       clean_detail(before) if before is not None else None)
+
+    def delete_many(self, ids) -> int:
+        self.ctx.session.require(self.delete_perm)
+        unique_ids = list(dict.fromkeys(ids))
+        if not unique_ids:
+            raise ValidationError("Sélectionnez au moins un élément à supprimer.")
+        with self.db.transaction():
+            for id_ in unique_ids:
+                self.delete(id_)
+        return len(unique_ids)

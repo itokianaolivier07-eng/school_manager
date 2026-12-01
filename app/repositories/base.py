@@ -22,7 +22,8 @@ class BaseRepository:
     columns = ()            # colonnes écrivables
     extra_cols = ""         # ex: ", c.name AS class_name"
     joins = ""              # ex: "LEFT JOIN classes c ON c.id = t.class_id"
-    search_fields = ()      # colonnes de la table "t" uniquement (préfixe LIKE 'abc%' => index utilisé)
+    search_fields = ()      # expressions SQL autorisées pour la recherche
+    search_word_fields = () # champs dont chaque mot peut être recherché séparément
     sort_fields = {}        # clé UI -> expression SQL (liste blanche)
     default_sort = "t.id"
 
@@ -43,9 +44,13 @@ class BaseRepository:
         search = (search or "").strip()
         if not search or not self.search_fields:
             return "", []
-        pattern = escape_like(search[:100]) + "%"
-        cond = " OR ".join(f"{f} LIKE ? ESCAPE '\\'" for f in self.search_fields)
-        return f" WHERE ({cond})", [pattern] * len(self.search_fields)
+        term = escape_like(search[:100])
+        conditions = [f"{field} LIKE ? ESCAPE '\\'" for field in self.search_fields]
+        params = [term + "%"] * len(self.search_fields)
+        for field in self.search_word_fields:
+            conditions.append(f"{field} LIKE ? ESCAPE '\\'")
+            params.append("% " + term + "%")
+        return f" WHERE ({' OR '.join(conditions)})", params
 
     def page(self, search="", sort=None, desc=False, limit=100, offset=0):
         where, params = self._where(search)

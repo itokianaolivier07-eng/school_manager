@@ -18,6 +18,8 @@ from app.database.migration12 import MIGRATION_12
 from app.database.migration13 import MIGRATION_13
 from app.database.migration14 import MIGRATION_14
 from app.database.migration15 import MIGRATION_15
+from app.database.migration16 import MIGRATION_16
+from app.database.migration17 import MIGRATION_17
 
 log = logging.getLogger(__name__)
 
@@ -105,7 +107,7 @@ MIGRATIONS = [(1, MIGRATION_1), (2, MIGRATION_2), (3, MIGRATION_3), (4, MIGRATIO
               (5, MIGRATION_5), (6, MIGRATION_6), (7, MIGRATION_7), (8, MIGRATION_8),
               (9, MIGRATION_9), (10, MIGRATION_10), (11, MIGRATION_11),
               (12, MIGRATION_12), (13, MIGRATION_13), (14, MIGRATION_14),
-              (15, MIGRATION_15)]
+              (15, MIGRATION_15), (16, MIGRATION_16), (17, MIGRATION_17)]
 
 
 def migrate(db) -> None:
