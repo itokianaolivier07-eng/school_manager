@@ -366,6 +366,10 @@ def test_tuition_screen_uses_named_activity_fees(qapp):
         "droit_amount": "Droit nouvelle inscription (Ar)",
         "droit_returning_amount": "Droit réinscription (Ar)",
     }
+    dialog = view.fees.dialog_factory("Tarif", view.fees.fields, {}, view.fees)
+    assert isinstance(dialog.form, QGridLayout)
+    assert dialog.form.columnCount() == 2
+    dialog.close()
 
 
 def test_payment_history_shows_gender_and_payment_status_without_view_action(qapp):
@@ -385,7 +389,12 @@ def test_payment_history_can_select_and_cancel_multiple_payments(qapp, monkeypat
     ctx, services = make_env()
     year = "2026-2027"
     class_id = services.classes.create({"name": "Classe sélection paiements", "school_year": year})
-    services.fees.create({"class_id": class_id, "monthly_amount": 1000, "droit_amount": 1000})
+    fee_dates = {
+        **{field: "2026-09-01" for field in school.FEE_DUE_DATE_FIELDS.values()},
+        school.MONTHLY_DUE_DAY_FIELD: 1,
+    }
+    services.fees.create({
+        **fee_dates, "class_id": class_id, "monthly_amount": 1000, "droit_amount": 1000})
     payment_ids = []
     for first_name, fee_code in (("Aina", "droit"), ("Miora", "september")):
         student_id = services.students.create(
@@ -431,7 +440,12 @@ def test_payment_history_dropdown_filters_by_class_and_school_year(qapp):
         student_id = services.students.create(
             {"first_name": class_name.replace(" ", ""), "last_name": "Rakoto",
              "birth_date": "2010-05-12", "class_id": class_id})
-        services.fees.create({"class_id": class_id, "monthly_amount": 0, "droit_amount": 100})
+        fee_dates = {
+            **{field: "2026-09-01" for field in school.FEE_DUE_DATE_FIELDS.values()},
+            school.MONTHLY_DUE_DAY_FIELD: 1,
+        }
+        services.fees.create({
+            **fee_dates, "class_id": class_id, "monthly_amount": 0, "droit_amount": 100})
         services.payments.record(
             student_id, {"fee_code": "droit", "amount": 100, "method": "cash"})
         class_ids.append(class_id)
@@ -452,21 +466,21 @@ def test_payment_history_dropdown_filters_by_class_and_school_year(qapp):
     assert view.history.model.row_at(0)["school_year"] == "2026-2027"
 
 
-def test_arrears_screen_has_filters_detailed_columns_and_csv_export(qapp):
+def test_arrears_screen_has_class_and_fee_filters_and_export(qapp):
     ctx, services = make_env()
     view = FeesView(services, ctx)
 
     arrears = view.arrears
     assert arrears.year_cb.objectName() == "arrearsSchoolYearFilter"
     assert arrears.class_cb.objectName() == "arrearsClassFilter"
-    assert arrears.month_cb.objectName() == "arrearsMonthFilter"
+    assert arrears.fee_cb.objectName() == "arrearsFeeFilter"
     assert arrears.year_cb.itemText(0) == "Toutes les années"
     assert arrears.class_cb.itemText(0) == "Toutes les classes"
-    assert arrears.month_cb.itemText(0) == "Tous les mois échus"
-    assert arrears.export_btn.text() == "Exporter CSV"
+    assert arrears.fee_cb.itemText(0) == "Tous les frais échus"
+    assert arrears.export_btn.text() == "Exporter…"
     assert [arrears.table.horizontalHeaderItem(i).text() for i in range(arrears.table.columnCount())] == [
-        "Matricule", "Nom", "Prénom", "Sexe", "Classe", "Année scolaire",
-        "Poste impayé", "Mois", "Dû", "Payé", "Reste à payer"]
+        "Matricule", "Nom", "Prénom", "Classe", "Frais", "Date limite",
+        "Montant dû", "Montant payé", "Reste à payer", "Total restant élève"]
     assert arrears.table.rowCount() == 0
     assert arrears.previous_btn.isEnabled() is False
     assert arrears.next_btn.isEnabled() is False
@@ -482,7 +496,7 @@ def test_arrears_table_paginates_large_result_sets(qapp):
             "student_id": index + 1, "matricule": f"MAT{index + 1}",
             "last_name": "Nom", "first_name": f"Prénom {index + 1}", "gender": "M",
             "class_name": "Classe A", "school_year": "2026-2027", "fee_label": "Écolage",
-            "month": 9, "due": 1000, "paid": 0, "balance": 1000,
+            "due_date": "2026-09-01", "due": 1000, "paid": 0, "balance": 1000,
             }
             for index in range(101)
         ]
@@ -493,6 +507,7 @@ def test_arrears_table_paginates_large_result_sets(qapp):
             "total": len(rows),
             "students": len(rows),
             "balance": sum(row["balance"] for row in rows),
+            "student_balances": {row["student_id"]: row["balance"] for row in rows},
             "page": page,
             "pages": (len(rows) + filters["size"] - 1) // filters["size"],
         }
@@ -519,7 +534,8 @@ def test_arrears_are_loaded_only_after_explicit_request(qapp):
     arrears = view.arrears
     calls = []
     arrears.sv.payments.arrears_page = lambda **_filters: calls.append(True) or {
-        "rows": [], "total": 0, "students": 0, "balance": 0, "page": 0, "pages": 1,
+        "rows": [], "total": 0, "students": 0, "balance": 0, "student_balances": {},
+        "page": 0, "pages": 1,
     }
 
     view.tabs.setCurrentWidget(arrears)

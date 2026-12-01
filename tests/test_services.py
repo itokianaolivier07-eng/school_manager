@@ -16,6 +16,18 @@ from tests.conftest import make_env
 VALID = {"first_name": "Miora", "last_name": "Rakoto", "birth_date": "2010-05-12"}
 
 
+def create_fee(svc, data):
+    class_row = svc.students.db.one(
+        "SELECT school_year FROM classes WHERE id=?", (data["class_id"],))
+    start = int(class_row["school_year"][:4])
+    deadlines = {school.MONTHLY_DUE_DAY_FIELD: 10}
+    for code, field in school.FEE_DUE_DATE_FIELDS.items():
+        month = 9
+        year = start if month >= 9 else start + 1
+        deadlines[field] = f"{year:04d}-{month:02d}-01"
+    return svc.fees.create({**deadlines, **data})
+
+
 def test_create_student_autogenerates_matricule(env):
     ctx, svc = env
     sid = svc.students.create(VALID)
@@ -74,7 +86,7 @@ def test_student_minimum_age_allows_four_months_but_not_three(env, monkeypatch):
 
 def test_student_schema_and_legacy_contact_privacy(env):
     ctx, svc = env
-    assert ctx.db.one("PRAGMA user_version")[0] == 16
+    assert ctx.db.one("PRAGMA user_version")[0] == 18
     class_columns = {row["name"] for row in ctx.db.all("PRAGMA table_info(classes)")}
     assert "level" not in class_columns
     assert ctx.db.one("SELECT name FROM sqlite_master WHERE type='table' AND name='tuition_fees'") is None
@@ -137,7 +149,7 @@ def test_migration_from_existing_database_preserves_student_data():
             None, None, None, 0)
         teacher = db.one("SELECT position FROM teachers WHERE employee_no='ENS001'")
         assert teacher["position"] == "Enseignante"
-        assert db.one("PRAGMA user_version")[0] == 16
+        assert db.one("PRAGMA user_version")[0] == 18
         class_columns = {row["name"] for row in db.all("PRAGMA table_info(classes)")}
         assert "level" not in class_columns
     finally:
@@ -161,7 +173,7 @@ def test_salary_migration_preserves_existing_monthly_rates():
         salary = db.one(
             "SELECT monthly_amount, pay_type, hourly_rate FROM employee_salaries WHERE employee_id=1")
         assert tuple(salary) == (350000, "monthly", 0)
-        assert db.one("PRAGMA user_version")[0] == 16
+        assert db.one("PRAGMA user_version")[0] == 18
     finally:
         db.close()
 
@@ -177,7 +189,7 @@ def test_arrears_index_migration_from_existing_database():
         assert db.one("PRAGMA user_version")[0] == 10
         migrate(db)
 
-        assert db.one("PRAGMA user_version")[0] == 16
+        assert db.one("PRAGMA user_version")[0] == 18
         assert db.one(
             "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_payments_arrears'")
     finally:
@@ -210,13 +222,50 @@ def test_registration_rate_migration_preserves_existing_tariffs():
 
         migrate(db)
 
-        assert db.one("PRAGMA user_version")[0] == 16
+        assert db.one("PRAGMA user_version")[0] == 18
+        due_date_columns = tuple(school.FEE_DUE_DATE_FIELDS.values())
+        migrated_fee = db.one(
+            "SELECT " + ", ".join(due_date_columns)
+            + " FROM class_tuition_fees WHERE class_id=1")
+        assert all(migrated_fee[column] is None for column in due_date_columns)
+        assert tuple(db.one(
+            "SELECT droit_amount, droit_returning_amount FROM class_tuition_fees "
+            "WHERE class_id=1")) == (700, 700)
         assert [row["enrollment_type"] for row in db.all(
             "SELECT enrollment_type FROM student_enrollments ORDER BY school_year")] == [
                 "new", "returning"]
         assert [row["droit_returning_amount"] for row in db.all(
             "SELECT droit_returning_amount FROM class_tuition_fees ORDER BY school_year")] == [
                 700, 700]
+    finally:
+        db.close()
+
+
+def test_monthly_deadline_migration_consolidates_consistent_monthly_dates():
+    db = Database()
+    try:
+        for version, sql in MIGRATIONS:
+            if version == 18:
+                break
+            db.conn.executescript(f"BEGIN;\n{sql}\nPRAGMA user_version={version};\nCOMMIT;")
+        class_id = db.execute(
+            "INSERT INTO classes (name, school_year) VALUES ('Classe échéance migrée', "
+            "'2026-2027')").lastrowid
+        columns = [f"due_date_{code}" for code in school.MONTH_FEE_CODES.values()]
+        values = [f"{2026 if month >= 9 else 2027}-{month:02d}-10"
+                  for month in school.SCHOOL_MONTHS]
+        db.execute(
+            "INSERT INTO class_tuition_fees (class_id, school_year, monthly_amount, "
+            + ", ".join(columns) + ") VALUES (?, '2026-2027', 1000, "
+            + ", ".join("?" for _ in columns) + ")",
+            (class_id, *values))
+
+        migrate(db)
+
+        assert db.one("PRAGMA user_version")[0] == 18
+        assert db.one(
+            f"SELECT {school.MONTHLY_DUE_DAY_FIELD} FROM class_tuition_fees "
+            "WHERE class_id=?", (class_id,))[0] == 10
     finally:
         db.close()
 
@@ -493,7 +542,7 @@ def test_search_works_on_joined_columns(env):
     _, svc = env
     year = "2026-2027"
     class_id = svc.classes.create({"name": "CP", "school_year": year})
-    svc.fees.create({"class_id": class_id, "monthly_amount": 1000})
+    create_fee(svc, {"class_id": class_id, "monthly_amount": 1000})
     svc.students.select_school_year(year)
     student_id = svc.students.create({
         **VALID, "first_name": "Miora Aina Soa Lova", "class_id": class_id})
@@ -647,7 +696,7 @@ def test_fees_and_payments(env):
     year = "2026-2027"
     class_id = svc.classes.create({"name": "Classe A", "school_year": year})
     student_id = svc.students.create({**VALID, "class_id": class_id, "tuition_discount": 20})
-    svc.fees.create({"class_id": class_id, "monthly_amount": 2500, "droit_amount": 1000,
+    create_fee(svc, {"class_id": class_id, "monthly_amount": 2500, "droit_amount": 1000,
                      "photocopy_amount": 200, "uniform_amount": 300, "activity_1_amount": 400})
 
     statement = svc.payments.statement(student_id)
@@ -683,7 +732,7 @@ def test_payment_can_be_recorded_with_its_actual_past_date(env):
     class_id = svc.classes.create({"name": "Classe date paiement", "school_year": year})
     svc.students.select_school_year(year)
     student_id = svc.students.create({**VALID, "class_id": class_id})
-    svc.fees.create({"class_id": class_id, "monthly_amount": 1000})
+    create_fee(svc, {"class_id": class_id, "monthly_amount": 1000})
     past_date = (date.today() - timedelta(days=10)).isoformat()
 
     payment_id, _ = svc.payments.record(
@@ -702,7 +751,7 @@ def test_cancel_many_is_atomic_and_keeps_each_cancellation_record(env):
     year = "2026-2027"
     class_id = svc.classes.create({"name": "Classe annulation groupée", "school_year": year})
     student_id = svc.students.create({**VALID, "class_id": class_id})
-    svc.fees.create({"class_id": class_id, "monthly_amount": 1000, "droit_amount": 1000})
+    create_fee(svc, {"class_id": class_id, "monthly_amount": 1000, "droit_amount": 1000})
     first_id, _ = svc.payments.record(
         student_id, {"fee_code": "droit", "amount": 500, "method": "cash"})
     second_id, _ = svc.payments.record(
@@ -725,11 +774,11 @@ def test_registration_and_reregistration_use_different_class_rates(env):
     next_class = svc.classes.create({"name": "Classe suivante", "school_year": next_year})
     svc.students.select_school_year(first_year)
     student_id = svc.students.create({**VALID, "class_id": first_class})
-    svc.fees.create({"class_id": first_class, "monthly_amount": 0, "droit_amount": 900,
+    create_fee(svc, {"class_id": first_class, "monthly_amount": 0, "droit_amount": 900,
                      "droit_returning_amount": 400})
     assert svc.payments.statement(student_id)["rows"][0]["due"] == 900
 
-    svc.fees.create({"class_id": next_class, "monthly_amount": 0, "droit_amount": 1000,
+    create_fee(svc, {"class_id": next_class, "monthly_amount": 0, "droit_amount": 1000,
                      "droit_returning_amount": 500})
     assert svc.students.default_enrollment_type(student_id, next_year) == "returning"
     svc.students.enroll_existing(student_id, next_class, next_year)
@@ -751,7 +800,7 @@ def test_registration_type_can_be_selected_and_is_used_for_arrears(env):
     svc.students.select_school_year(year)
     student_id = svc.students.create({
         **VALID, "class_id": class_id, "enrollment_type": "returning"})
-    svc.fees.create({"class_id": class_id, "monthly_amount": 0, "droit_amount": 800,
+    create_fee(svc, {"class_id": class_id, "monthly_amount": 0, "droit_amount": 800,
                      "droit_returning_amount": 300})
 
     assert svc.payments.statement(student_id)["rows"][0]["due"] == 300
@@ -766,7 +815,7 @@ def test_payment_history_reports_gender_and_settlement_state(env):
     _, svc = env
     class_id = svc.classes.create({"name": "Classe Paiements", "school_year": "2026-2027"})
     student_id = svc.students.create({**VALID, "class_id": class_id, "gender": "F"})
-    svc.fees.create({"class_id": class_id, "monthly_amount": 0, "photocopy_amount": 200})
+    create_fee(svc, {"class_id": class_id, "monthly_amount": 0, "photocopy_amount": 200})
 
     first_id, _ = svc.payments.record(
         student_id, {"fee_code": "photocopie", "amount": 100, "method": "cash"})
@@ -797,7 +846,7 @@ def test_payment_history_is_grouped_by_class_and_school_year(env):
         class_id = svc.classes.create({"name": name, "school_year": year})
         svc.students.select_school_year(year)
         student_id = svc.students.create({**VALID, "first_name": name.replace(" ", ""), "class_id": class_id})
-        svc.fees.create({"class_id": class_id, "monthly_amount": 0, "droit_amount": 200})
+        create_fee(svc, {"class_id": class_id, "monthly_amount": 0, "droit_amount": 200})
         svc.payments.record(student_id, {"fee_code": "droit", "amount": 100, "method": "cash"})
 
     history = svc.payments.page().rows
@@ -815,8 +864,8 @@ def test_arrears_respect_the_class_school_year(env):
     svc.students.create({**VALID, "class_id": old_class})
     svc.students.select_school_year(future_year)
     svc.students.create({**VALID, "first_name": "Aina", "class_id": future_class})
-    svc.fees.create({"class_id": old_class, "monthly_amount": 1000})
-    svc.fees.create({"class_id": future_class, "monthly_amount": 1000})
+    create_fee(svc, {"class_id": old_class, "monthly_amount": 1000})
+    create_fee(svc, {"class_id": future_class, "monthly_amount": 1000})
 
     arrears = svc.payments.arrears(class_id=old_class, today=date(2026, 9, 15))
     assert sum(row["balance"] for row in arrears) == 10000
@@ -829,9 +878,12 @@ def test_arrears_filter_class_year_month_and_csv_export(env, tmp_path):
     class_id = svc.classes.create({"name": "Classe Impayés", "school_year": "2026-2027"})
     student_id = svc.students.create({
         **VALID, "class_id": class_id, "gender": "F", "matricule": "IMP001"})
-    svc.fees.create({
+    create_fee(svc, {
         "class_id": class_id, "monthly_amount": 1000, "droit_amount": 500,
         "photocopy_amount": 250,
+        "due_date_droit": "2026-09-01",
+        "due_date_photocopy": "2026-09-01",
+        school.MONTHLY_DUE_DAY_FIELD: 1,
     })
     svc.payments.record(
         student_id, {"fee_code": "photocopie", "amount": 250, "method": "cash"})
@@ -845,7 +897,8 @@ def test_arrears_filter_class_year_month_and_csv_export(env, tmp_path):
 
     october = svc.payments.arrears(
         class_id=class_id, school_year="2026-2027", month=10, today=date(2026, 10, 15))
-    assert [(row["fee_code"], row["balance"]) for row in october] == [("october", 1000)]
+    assert [(row["fee_code"], row["balance"]) for row in october] == [
+        ("droit", 500), ("september", 1000), ("october", 1000)]
     assert svc.payments.arrears(
         class_id=class_id, school_year="2026-2027", month=11, today=date(2026, 10, 15)) == []
 
@@ -854,9 +907,10 @@ def test_arrears_filter_class_year_month_and_csv_export(env, tmp_path):
         path, class_id=class_id, school_year="2026-2027", month=10,
         today=date(2026, 10, 15))
     exported = path.read_text(encoding="utf-8-sig")
-    assert count == 1
-    assert "Poste impayé" in exported and "Féminin" in exported
-    assert "Écolage" in exported and "Octobre" in exported and "Droit" not in exported
+    assert count == 3
+    assert "Frais" in exported and "Date limite" in exported
+    assert "Octobre" in exported and "Droit" in exported
+    assert "Total restant élève (Ar)" in exported
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
@@ -868,7 +922,9 @@ def test_arrears_page_is_filtered_and_matches_complete_report(env):
             **VALID, "first_name": ("Aina", "Bao", "Soa")[i], "class_id": class_id})
         for i in range(3)
     ]
-    svc.fees.create({"class_id": class_id, "monthly_amount": 1000})
+    create_fee(svc, {
+        "class_id": class_id, "monthly_amount": 1000, school.MONTHLY_DUE_DAY_FIELD: 1,
+    })
     for student_id in student_ids:
         svc.payments.record(
             student_id, {"fee_code": "october", "amount": 200, "method": "cash"})
@@ -881,11 +937,147 @@ def test_arrears_page_is_filtered_and_matches_complete_report(env):
     second_page = svc.payments.arrears_page(
         class_id=class_id, school_year="2026-2027", month=10, today=date(2026, 10, 15),
         page=1, size=2)
+    third_page = svc.payments.arrears_page(
+        class_id=class_id, school_year="2026-2027", month=10, today=date(2026, 10, 15),
+        page=2, size=2)
 
-    assert first_page["total"] == len(report) == 3
+    assert first_page["total"] == len(report) == 6
     assert first_page["students"] == 3
-    assert first_page["balance"] == sum(row["balance"] for row in report) == 2400
-    assert first_page["rows"] + second_page["rows"] == report
+    assert first_page["balance"] == sum(row["balance"] for row in report) == 5400
+    assert first_page["rows"] + second_page["rows"] + third_page["rows"] == report
+
+
+def test_fee_deadline_is_due_only_the_following_day_and_partial_payment_remains(env):
+    _, svc = env
+    year = "2026-2027"
+    class_id = svc.classes.create({"name": "Classe échéance", "school_year": year})
+    student_id = svc.students.create({**VALID, "class_id": class_id})
+    create_fee(svc, {
+        "class_id": class_id, "monthly_amount": 1000,
+        school.MONTHLY_DUE_DAY_FIELD: 15,
+    })
+
+    assert svc.payments.arrears(class_id=class_id, today=date(2026, 9, 15)) == []
+    assert [row["fee_code"] for row in svc.payments.arrears(
+        class_id=class_id, today=date(2026, 9, 16))] == ["september"]
+
+    svc.payments.record(
+        student_id, {"fee_code": "september", "amount": 400, "method": "cash"},
+        school_year=year)
+    arrears = svc.payments.arrears(class_id=class_id, today=date(2026, 9, 16))
+    assert [(row["due"], row["paid"], row["balance"]) for row in arrears] == [(1000, 400, 600)]
+
+
+def test_month_filter_includes_only_fees_due_by_selected_month_deadline(env):
+    _, svc = env
+    year = "2026-2027"
+    class_id = svc.classes.create({"name": "Classe échéance novembre", "school_year": year})
+    svc.students.create({**VALID, "class_id": class_id})
+    create_fee(svc, {
+        "class_id": class_id, "monthly_amount": 1000, "droit_amount": 300,
+        "activity_1_amount": 500, "activity_2_amount": 600,
+        "due_date_droit": "2026-09-10",
+        school.MONTHLY_DUE_DAY_FIELD: 15,
+        "due_date_activity_1": "2026-11-10",
+        "due_date_activity_2": "2026-12-20",
+    })
+
+    arrears = svc.payments.arrears(
+        class_id=class_id, fee_code="november", today=date(2026, 12, 1))
+    assert {row["fee_code"] for row in arrears} == {
+        "droit", "september", "october", "november", "activity_1"}
+    assert not {row["fee_code"] for row in arrears} & {
+        "december", "january", "activity_2"}
+
+    options = {row["fee_code"]: row for row in svc.payments.arrears_fee_options(
+        class_id=class_id, school_year=year, today=date(2026, 12, 1))}
+    assert options["november"]["enabled"] is True
+    assert options["december"]["enabled"] is False
+    assert "Pas encore exigible" in options["december"]["label"]
+
+
+def test_arrears_follow_september_to_june_order_across_new_year(env):
+    _, svc = env
+    year = "2026-2027"
+    class_id = svc.classes.create({"name": "Classe nouvel an", "school_year": year})
+    svc.students.create({**VALID, "class_id": class_id})
+    create_fee(svc, {
+        "class_id": class_id, "monthly_amount": 1000,
+        school.MONTHLY_DUE_DAY_FIELD: 10,
+    })
+
+    report = svc.payments.arrears(
+        class_id=class_id, fee_code="january", today=date(2027, 1, 11))
+    assert [row["fee_code"] for row in report] == [
+        "september", "october", "november", "december", "january"]
+
+
+def test_monthly_deadline_clamps_to_month_end_when_configured_day_does_not_exist(env):
+    _, svc = env
+    year = "2026-2027"
+    class_id = svc.classes.create({"name": "Classe échéance février", "school_year": year})
+    svc.students.create({**VALID, "class_id": class_id})
+    create_fee(svc, {
+        "class_id": class_id, "monthly_amount": 1000,
+        school.MONTHLY_DUE_DAY_FIELD: 31,
+    })
+
+    not_due = svc.payments.arrears(
+        class_id=class_id, fee_code="february", today=date(2027, 2, 28))
+    assert "february" not in {row["fee_code"] for row in not_due}
+    overdue = svc.payments.arrears(
+        class_id=class_id, fee_code="february", today=date(2027, 3, 1))
+    february = next(row for row in overdue if row["fee_code"] == "february")
+    assert february["due_date"] == "2027-02-28"
+
+
+def test_fee_deadlines_are_required_and_legacy_missing_dates_are_reported(env):
+    ctx, svc = env
+    class_id = svc.classes.create({"name": "Classe sans échéance", "school_year": "2026-2027"})
+    with pytest.raises(ValidationError, match="Jour limite d'écolage est obligatoire"):
+        svc.fees.create({"class_id": class_id, "monthly_amount": 1000})
+
+    ctx.db.execute(
+        "INSERT INTO class_tuition_fees (class_id, school_year, monthly_amount) "
+        "VALUES (?, '2026-2027', 1000)", (class_id,))
+    missing = svc.payments.missing_fee_deadlines()
+    assert (class_id, "monthly") in {
+        (row["class_id"], row["fee_code"]) for row in missing}
+
+
+@pytest.mark.parametrize("extension", [".csv", ".xlsx", ".xls", ".ods"])
+def test_student_import_export_supports_all_tabular_formats(env, tmp_path, extension):
+    _, svc = env
+    year = school.current_school_year()
+    class_id = svc.classes.create({"name": "Classe formats", "school_year": year})
+    svc.students.create({**VALID, "class_id": class_id})
+    path = tmp_path / f"eleves{extension}"
+
+    assert svc.students.export_file(path) == 1
+    ctx2, svc2 = make_env("admin")
+    class_id2 = svc2.classes.create({"name": "Classe formats", "school_year": year})
+    svc2.students.select_school_year(year)
+    report = svc2.students.import_file(path)
+
+    assert report.inserted == 1
+    assert report.errors == []
+    assert svc2.students.page().rows[0]["class_id"] == class_id2
+    if extension == ".csv":
+        assert path.read_bytes().startswith(b"\xef\xbb\xbf")
+
+
+def test_student_csv_import_detects_semicolon_delimiter(env, tmp_path):
+    _, svc = env
+    path = tmp_path / "eleves.csv"
+    path.write_text(
+        "first_name;last_name;birth_date\nAina;Rabe;2010-01-01\n",
+        encoding="utf-8-sig")
+
+    report = svc.students.import_file(path)
+
+    assert report.inserted == 1
+    assert report.errors == []
+    assert svc.students.page().rows[0]["first_name"] == "Aina"
 
 
 def test_dashboard_and_billing_permissions():

@@ -23,8 +23,19 @@ class TuitionFeeRepository(BaseRepository):
                "droit_returning_amount", "photocopy_amount", "uniform_amount",
                "activity_1_amount", "activity_2_amount", "activity_3_amount",
                "activity_4_amount", "activity_5_amount",
+               school.MONTHLY_DUE_DAY_FIELD,
                *school.FEE_DUE_DATE_FIELDS.values())
-    extra_cols = ", c.name AS class_name"
+    missing_deadline_cases = [
+        f"CASE WHEN monthly_amount > 0 AND {school.MONTHLY_DUE_DAY_FIELD} IS NULL "
+        "THEN 1 ELSE 0 END"
+    ]
+    for code, deadline_field in school.FEE_DUE_DATE_FIELDS.items():
+        amount = ("max(droit_amount, droit_returning_amount)" if code == "droit"
+                  else school.FEE_AMOUNT_FIELDS[code])
+        missing_deadline_cases.append(
+            f"CASE WHEN {amount} > 0 AND {deadline_field} IS NULL THEN 1 ELSE 0 END")
+    extra_cols = ", c.name AS class_name, " + " + ".join(missing_deadline_cases) + \
+        " AS missing_deadlines"
     joins = "JOIN classes c ON c.id = t.class_id"
     search_fields = ("c.name", "t.school_year")
     sort_fields = {"class_name": "c.name", "school_year": "t.school_year",

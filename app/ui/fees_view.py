@@ -1,6 +1,7 @@
 """Écolages : encaissement, reçus PDF, impayés, historique et tarifs."""
 import html
 from datetime import date
+from pathlib import Path
 
 from PyQt6.QtCore import QSignalBlocker, QTimer, Qt
 from PyQt6.QtGui import QBrush, QColor, QPageSize, QPdfWriter, QTextDocument
@@ -249,34 +250,40 @@ class ArrearsTab(QWidget):
         for school_class in classes:
             self.class_cb.addItem(
                 f"{school_class['name']} - {school_class['school_year']}", school_class["id"])
-        self.month_cb = QComboBox()
-        self.month_cb.setObjectName("arrearsMonthFilter")
-        self.month_cb.addItem("Tous les mois échus", None)
-        for month in school.SCHOOL_MONTHS:
-            self.month_cb.addItem(school.MONTH_NAMES[month], month)
+        self.fee_cb = QComboBox()
+        self.fee_cb.setObjectName("arrearsFeeFilter")
+        self._refresh_fee_filter()
         self.compute_btn = QPushButton("Afficher les impayés")
         self.compute_btn.clicked.connect(self.compute)
-        self.export_btn = QPushButton("Exporter CSV")
+        self.export_btn = QPushButton("Exporter…")
         self.export_btn.setObjectName("secondaryButton")
         self.export_btn.setEnabled(ctx.session.can("payments.export"))
-        self.export_btn.clicked.connect(self.export_csv)
+        self.export_btn.clicked.connect(self.export_file)
         top = QHBoxLayout()
         top.addWidget(QLabel("Année scolaire"))
         top.addWidget(self.year_cb)
         top.addWidget(QLabel("Classe"))
         top.addWidget(self.class_cb, 1)
-        top.addWidget(QLabel("Mois d'écolage"))
-        top.addWidget(self.month_cb)
+        top.addWidget(QLabel("Type de frais"))
+        top.addWidget(self.fee_cb, 1)
         top.addWidget(self.compute_btn)
         top.addWidget(self.export_btn)
-        self.table = QTableWidget(0, 11)
+        self.deadline_warning = QLabel()
+        self.deadline_warning.setObjectName("missingFeeDeadlines")
+        self.deadline_warning.setWordWrap(True)
+        self.configure_deadlines_btn = QPushButton("Configurer les échéances")
+        self.configure_deadlines_btn.setVisible(ctx.session.can("fees.write"))
+        notice_row = QHBoxLayout()
+        notice_row.addWidget(self.deadline_warning, 1)
+        notice_row.addWidget(self.configure_deadlines_btn)
+        self.table = QTableWidget(0, 10)
         self.table.setHorizontalHeaderLabels([
-            "Matricule", "Nom", "Prénom", "Sexe", "Classe", "Année scolaire",
-            "Poste impayé", "Mois", "Dû", "Payé", "Reste à payer"])
+            "Matricule", "Nom", "Prénom", "Classe", "Frais", "Date limite",
+            "Montant dû", "Montant payé", "Reste à payer", "Total restant élève"])
         self.table.horizontalHeader().setDefaultAlignment(
             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.total = QLabel("Choisissez les filtres puis cliquez sur « Afficher les impayés ».")
@@ -286,7 +293,7 @@ class ArrearsTab(QWidget):
         self.filters = None
         self.year_cb.currentIndexChanged.connect(self._year_changed)
         self.class_cb.currentIndexChanged.connect(self._filters_changed)
-        self.month_cb.currentIndexChanged.connect(self._filters_changed)
+        self.fee_cb.currentIndexChanged.connect(self._filters_changed)
         self.previous_btn = QPushButton("Précédent")
         self.previous_btn.setObjectName("arrearsPreviousPage")
         self.previous_btn.setEnabled(False)
@@ -303,14 +310,16 @@ class ArrearsTab(QWidget):
         pagination.addWidget(self.next_btn)
         lay = QVBoxLayout(self)
         lay.addLayout(top)
+        lay.addLayout(notice_row)
         lay.addWidget(self.table, 1)
         lay.addLayout(pagination)
+        self._refresh_deadline_warning()
 
     def compute(self):
         self.filters = {
             "class_id": self.class_cb.currentData(),
             "school_year": self.year_cb.currentData(),
-            "month": self.month_cb.currentData(),
+            "fee_code": self.fee_cb.currentData(),
         }
         self.page = 0
         self._load_page()
@@ -320,6 +329,7 @@ class ArrearsTab(QWidget):
         self._filters_changed()
 
     def _filters_changed(self):
+        self._refresh_fee_filter()
         if self.filters is not None:
             self.compute()
 
@@ -331,9 +341,39 @@ class ArrearsTab(QWidget):
             (f"{item['name']} - {item['school_year']}", item["id"])
             for item in classes]
         self._set_class_filter(items, selected)
+        self._refresh_fee_filter()
 
     def _set_class_filter(self, items, selected):
         _replace_combo_items(self.class_cb, items, selected)
+
+    def _refresh_fee_filter(self, selected=None):
+        if selected is None:
+            selected = self.fee_cb.currentData() if self.fee_cb.count() else None
+        options = self.sv.payments.arrears_fee_options(
+            self.class_cb.currentData(), self.year_cb.currentData())
+        blocker = QSignalBlocker(self.fee_cb)
+        self.fee_cb.clear()
+        self.fee_cb.addItem("Tous les frais échus", None)
+        for option in options:
+            self.fee_cb.addItem(option["label"], option["fee_code"])
+            index = self.fee_cb.count() - 1
+            self.fee_cb.setItemData(
+                index, option["label"], Qt.ItemDataRole.ToolTipRole)
+            self.fee_cb.model().item(index).setEnabled(option["enabled"])
+        index = self.fee_cb.findData(selected)
+        if index > 0 and not options[index - 1]["enabled"]:
+            index = 0
+        self.fee_cb.setCurrentIndex(index if index >= 0 else 0)
+        del blocker
+
+    def _refresh_deadline_warning(self):
+        missing = self.sv.payments.missing_fee_deadlines()
+        if missing:
+            self.deadline_warning.setText(
+                f"⚠ {len(missing)} frais sans date limite. L'administrateur doit les renseigner "
+                "dans l'onglet « Tarifs par classe ».")
+        else:
+            self.deadline_warning.clear()
 
     def refresh_filters(self):
         selected_year = self.year_cb.currentData()
@@ -347,11 +387,13 @@ class ArrearsTab(QWidget):
             (f"{item['name']} - {item['school_year']}", item["id"])
             for item in classes]
         _replace_combo_items(self.class_cb, class_items, selected_class)
+        self._refresh_fee_filter(self.fee_cb.currentData())
+        self._refresh_deadline_warning()
         if self.filters is not None:
             updated = {
                 "class_id": self.class_cb.currentData(),
                 "school_year": self.year_cb.currentData(),
-                "month": self.month_cb.currentData(),
+                "fee_code": self.fee_cb.currentData(),
             }
             if updated != self.filters:
                 self.page = 0
@@ -375,10 +417,9 @@ class ArrearsTab(QWidget):
         self.table.setRowCount(len(page_rows))
         for i, r in enumerate(page_rows):
             values = (
-                r["matricule"], r["last_name"], r["first_name"], LABELS["gender"].get(r["gender"], ""),
-                r["class_name"], r["school_year"], r["fee_label"],
-                school.MONTH_NAMES.get(r["month"], "") if r["month"] else "-",
-                school.fmt_ar(r["due"]), school.fmt_ar(r["paid"]), school.fmt_ar(r["balance"]),
+                r["matricule"], r["last_name"], r["first_name"], r["class_name"], r["fee_label"],
+                r["due_date"], school.fmt_ar(r["due"]), school.fmt_ar(r["paid"]),
+                school.fmt_ar(r["balance"]), school.fmt_ar(result["student_balances"][r["student_id"]]),
             )
             for j, value in enumerate(values):
                 v = value
@@ -400,16 +441,25 @@ class ArrearsTab(QWidget):
             self.page += 1
             self._load_page()
 
-    def export_csv(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Exporter les impayés", "impayes.csv", "CSV (*.csv)")
+    def export_file(self):
+        formats = "CSV (*.csv);;Excel (*.xlsx);;Excel 97-2003 (*.xls);;LibreOffice Calc (*.ods)"
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Exporter les impayés", "impayes.csv", formats)
         if not path:
             return
+        extension = {
+                "CSV (*.csv)": ".csv",
+                "Excel (*.xlsx)": ".xlsx",
+                "Excel 97-2003 (*.xls)": ".xls",
+                "LibreOffice Calc (*.ods)": ".ods",
+            }.get(selected_filter, ".csv")
+        if Path(path).suffix.lower() != extension:
+            path = str(Path(path).with_suffix(extension))
         try:
-            count = self.sv.payments.export_arrears_csv(
-                path, class_id=self.class_cb.currentData(),
-                school_year=self.year_cb.currentData(), month=self.month_cb.currentData())
-            QMessageBox.information(self, "Export CSV", f"{count} poste(s) impayé(s) exporté(s).")
+            if self.filters is None:
+                self.compute()
+            count = self.sv.payments.export_arrears(path, **self.filters)
+            QMessageBox.information(self, "Export", f"{count} ligne(s) exportée(s).")
         except Exception as e:
             handle_error(self, e)
 
@@ -515,17 +565,39 @@ class FeesView(QWidget):
                 ("activity_5_amount", "Autre"),
             ]
             cols = [("class_name", "Classe"), ("school_year", "Année"),
-                    ("monthly_amount", "Écolage mensuel (Ar)")] + [
+                    ("monthly_amount", "Écolage mensuel (Ar)"),
+                    ("missing_deadlines", "Échéances manquantes")] + [
                         (key, f"{label} (Ar)") for key, label in amount_fields]
             fields = [Field("class_id", "Classe", "combo", required=True,
                             choices=services.fees.class_options),
                       Field("monthly_amount", "Écolage mensuel, septembre à juin (Ar)", "number",
-                            required=True, maximum=school.MAX_AMOUNT, decimals=0, step=1000)]
+                            required=True, maximum=school.MAX_AMOUNT, decimals=0, step=1000),
+                      Field(school.MONTHLY_DUE_DAY_FIELD,
+                            "Jour limite d'écolage (1 à 31)", "number_optional",
+                            minimum=1, maximum=31, decimals=0, step=1)]
             fields.extend(Field(key, f"{label} (Ar)", "number", maximum=school.MAX_AMOUNT,
                                 decimals=0, step=1000, default=0) for key, label in amount_fields)
+            due_date_labels = {
+                **{code: label for code, label in zip(
+                    ("droit", "photocopie", "tenue", *school.ACTIVITY_FEE_CODES),
+                    ("Droit", "Photocopie", "Tenue", "Calendrier", "Classe verte",
+                     "Enveloppe", "Fête de fin d'année", "Autre"))},
+            }
+            fields.extend(
+                Field(field, f"Date limite - {due_date_labels[code]}", "date_optional",
+                      required=True)
+                for code, field in school.FEE_DUE_DATE_FIELDS.items())
             self.fees = CrudView(services.fees, cols, fields, ctx, noun="tarif",
+                                 dialog_factory=lambda title, dialog_fields, initial, parent,
+                                 readonly=False: FormDialog(
+                                     title, dialog_fields, initial, parent,
+                                     readonly=readonly, columns=2),
                                  on_change=on_change)
             self.tabs.addTab(self.fees, "Tarifs par classe")
+            self.arrears.configure_deadlines_btn.clicked.connect(
+                lambda: self.tabs.setCurrentWidget(self.fees))
+            self.arrears.configure_deadlines_btn.setVisible(
+                ctx.session.can("fees.write"))
         self.tabs.currentChanged.connect(lambda _i: self._refresh_tab())
         lay = QVBoxLayout(self)
         lay.addWidget(self.tabs)
@@ -564,6 +636,7 @@ class FeesView(QWidget):
 
     def refresh(self):
         self.collect.refresh()
+        self.arrears.refresh_filters()
         self.arrears.refresh()
         self.history.refresh()
         if hasattr(self, "fees"):

@@ -37,7 +37,7 @@ app/repositories/            SQL paramétré uniquement                         
 app/database/                connexion SQLite durcie, migrations versionnées
 app/core/                    sécurité (scrypt), RBAC, session, validateurs, exceptions
 ```
-Fonctions : tableau de bord, élèves (import/export CSV), enseignants, classes, tarifs scolaires,
+Fonctions : tableau de bord, élèves (import/export CSV, Excel et Calc), enseignants, classes, tarifs scolaires,
 encaissements, reçus PDF, annulations, impayés, utilisateurs et sauvegardes.
 Les niveaux proposés pour la crèche, la garderie et l'école vont de Crèche, Garderie, PS, MS, GS, CP,
 CE1, CE2, CM1, CM2 jusqu'à 6è, 5è, 4è et 3è. Les âges de validation couvrent ces parcours dès un an.
@@ -55,8 +55,17 @@ classe verte, enveloppe, fête de fin d'année, autre et
 mensualités de septembre à juin. La situation de chaque élève affiche ces 18 postes séparément.
 Le type d'inscription est proposé selon l'historique annuel de l'élève et peut être corrigé à la
 saisie ou lors d'une réinscription.
-L'onglet Impayés permet de filtrer par classe, année scolaire et mois d'écolage, puis d'exporter les postes
-impayés détaillés en CSV.
+Les dates limites des tarifs sont configurées par classe et année scolaire. L'écolage mensuel utilise
+un jour limite unique (par exemple le 10) appliqué à chaque mois de septembre à juin; si ce jour
+n'existe pas dans un mois, la date limite est le dernier jour du mois. Les autres frais gardent leur
+date limite propre. Les anciennes lignes sans échéance sont signalées dans l'onglet Impayés et doivent
+être renseignées dans « Tarifs par classe ». Un frais est impayé à partir du lendemain de sa date limite
+si un solde reste dû.
+L'onglet Impayés filtre par classe et par frais; choisir un mois d'écolage inclut les frais échus
+jusqu'à cette date limite, selon l'ordre scolaire de septembre à juin. Le tableau et l'export partagent
+les mêmes filtres; les exports incluent le solde de chaque poste ainsi que le total par élève.
+Les imports et exports tabulaires acceptent CSV (UTF-8, BOM à l'export, séparateur détecté à l'import),
+XLSX, XLS et ODS. Les imports valident les colonnes et rapportent les erreurs par ligne.
 La fiche élève peut contenir le tuteur et les noms du père et de la mère ; ces trois informations sont facultatives.
 
 ## Sécurité

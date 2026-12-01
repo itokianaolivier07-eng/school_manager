@@ -1,7 +1,4 @@
 """Élèves : CRUD + import/export CSV sécurisés (30 000+ lignes)."""
-import csv
-import os
-import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import date
@@ -15,11 +12,13 @@ from app.repositories.base import used_school_years
 from app.repositories.repos import StudentRepository
 from app.services.audit import clean_detail, log_event
 from app.services.base import CrudService, Page, normalize_pagination, translate_integrity
+from app.services.tabular import csv_safe, read_table, write_table
 
 EXPORT_COLS = ("matricule", "last_name", "first_name", "birth_date", "gender", "tutor_name",
                "tutor_phone", "tutor_profession", "father_name", "father_phone", "father_profession",
                "mother_name", "mother_phone", "mother_profession",
                "tuition_discount", "address", "class_name", "status")
+IMPORT_COLS = set(EXPORT_COLS) | {"class", "guardian_name", "enrollment_type"}
 STATUSES = ("active", "suspended", "graduated", "left")
 
 
@@ -28,22 +27,6 @@ class ImportReport:
     inserted: int = 0
     duplicates: int = 0
     errors: list = field(default_factory=list)   # (ligne, message)
-
-
-_FORMULA_PREFIX = ("=", "@", "\t", "\r")
-_NUMBERISH = re.compile(r"^[+-]?[\d][\d\s().\-]*$")
-
-
-def csv_safe(value) -> str:
-    """Neutralise l'injection de formules (Excel/LibreOffice) dans les exports,
-    sans altérer les nombres et téléphones légitimes commençant par '+' ou '-'."""
-    s = "" if value is None else str(value)
-    head = s[:1]
-    if head in _FORMULA_PREFIX:
-        return "'" + s
-    if head in ("+", "-") and not _NUMBERISH.match(s):
-        return "'" + s
-    return s
 
 
 class StudentService(CrudService):
@@ -239,7 +222,7 @@ class StudentService(CrudService):
                 raise NotFoundError("Inscription annuelle introuvable.")
 
     # --- Import / export ---
-    def import_csv(self, path) -> ImportReport:
+    def import_file(self, path) -> ImportReport:
         self.ctx.session.require("students.import")
         p = Path(path)
         if p.stat().st_size > config.MAX_IMPORT_BYTES:
@@ -265,54 +248,61 @@ class StudentService(CrudService):
             report.duplicates += len(batch) - n
             batch.clear()
 
-        with open(p, newline="", encoding="utf-8-sig") as f:
-            reader = csv.DictReader(f)
-            missing = {"first_name", "last_name", "birth_date"} - set(reader.fieldnames or [])
-            if missing:
-                raise ValidationError("Colonnes manquantes : " + ", ".join(sorted(missing)))
-            with self.db.transaction():
-                for line, row in enumerate(reader, start=2):
-                    try:
-                        row = dict(row)
-                        if "tutor_name" not in row and "guardian_name" in row:
-                            row["tutor_name"] = row["guardian_name"]
-                        cname = (row.pop("class", None) or row.pop("class_name", None) or "").strip().upper()
-                        if cname:
-                            if cname not in classes:
-                                raise ValidationError(f"Classe inconnue : {cname}")
-                            row["class_id"] = classes[cname]
-                        batch.append(self.validate(row))
-                    except AppError as e:
-                        if len(report.errors) < 200:
-                            report.errors.append((line, str(e)))
-                    if len(batch) >= 1000:
-                        flush()
-                flush()
-                log_event(self.ctx, "import", self.entity, None,
-                          {"inserted": report.inserted, "duplicates": report.duplicates,
-                           "errors": len(report.errors), "school_year": self.school_year})
+        headers, rows = read_table(p)
+        if len(headers) != len(set(headers)):
+            raise ValidationError("Le fichier contient des noms de colonnes en double.")
+        missing = {"first_name", "last_name", "birth_date"} - set(headers)
+        if missing:
+            raise ValidationError("Colonnes manquantes : " + ", ".join(sorted(missing)))
+        unknown = set(headers) - IMPORT_COLS
+        if unknown:
+            raise ValidationError("Colonnes inconnues : " + ", ".join(sorted(unknown)))
+        with self.db.transaction():
+            for line, values in enumerate(rows, start=2):
+                try:
+                    row = dict(zip(headers, values))
+                    if "tutor_name" not in row and "guardian_name" in row:
+                        row["tutor_name"] = row["guardian_name"]
+                    cname = (row.pop("class", None) or row.pop("class_name", None) or "").strip().upper()
+                    if cname:
+                        if cname not in classes:
+                            raise ValidationError(f"Classe inconnue : {cname}")
+                        row["class_id"] = classes[cname]
+                    batch.append(self.validate(row))
+                except AppError as e:
+                    if len(report.errors) < 200:
+                        report.errors.append((line, str(e)))
+                if len(batch) >= 1000:
+                    flush()
+            flush()
+            log_event(self.ctx, "import", self.entity, None,
+                      {"inserted": report.inserted, "duplicates": report.duplicates,
+                       "errors": len(report.errors), "school_year": self.school_year})
         return report
 
-    def export_csv(self, path, search="") -> int:
+    def import_csv(self, path) -> ImportReport:
+        return self.import_file(path)
+
+    def export_file(self, path, search="") -> int:
         self.ctx.session.require("students.export")
         where, params = self.repo._where(search)
         conditions = [where[7:]] if where else []
         conditions.append("e.school_year=?")
         sql = (f"{self.repo._select()} WHERE {' AND '.join(conditions)} "
                "ORDER BY t.last_name, t.first_name, t.id")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        n = 0
-        with os.fdopen(fd, "w", newline="", encoding="utf-8-sig") as f:
-            if hasattr(os, "fchmod"):          # absent sous Windows (Python < 3.13)
-                os.fchmod(f.fileno(), 0o600)
-            w = csv.writer(f)
-            w.writerow(EXPORT_COLS)
-            cur = self.db.conn.execute(sql, [*params, self.school_year])
-            while True:
-                rows = cur.fetchmany(1000)
-                if not rows:
-                    break
-                for r in rows:
-                    w.writerow([csv_safe(r[c]) for c in EXPORT_COLS])
-                n += len(rows)
-        return n
+        cur = self.db.conn.execute(sql, [*params, self.school_year])
+        count = self.repo.count_for_year(self.school_year, search)
+
+        def records():
+            try:
+                while rows := cur.fetchmany(1000):
+                    for row in rows:
+                        yield [row[column] for column in EXPORT_COLS]
+            finally:
+                cur.close()
+
+        write_table(path, EXPORT_COLS, records())
+        return count
+
+    def export_csv(self, path, search="") -> int:
+        return self.export_file(path, search)

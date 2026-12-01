@@ -1,7 +1,6 @@
 """Écolages : tarifs par niveau, encaissements, reçus, annulations, impayés, charges."""
-import csv
+import calendar
 import heapq
-import os
 from datetime import date
 
 from app import config
@@ -13,7 +12,7 @@ from app.repositories.finance_repos import (ExpenseRepository, PaymentRepository
                                             TuitionFeeRepository)
 from app.services.audit import log_event
 from app.services.base import CrudService, Page, normalize_pagination
-from app.services.student_service import csv_safe
+from app.services.tabular import write_table
 
 
 class FeeService(CrudService):
@@ -40,6 +39,9 @@ class FeeService(CrudService):
             maximum=school.MAX_AMOUNT)
         clean["droit_returning_amount"] = (
             clean["droit_amount"] if returning_amount is None else returning_amount)
+        clean[school.MONTHLY_DUE_DAY_FIELD] = V.integer(
+            data, school.MONTHLY_DUE_DAY_FIELD, "Jour limite d'écolage",
+            required=clean["monthly_amount"] > 0, minimum=1, maximum=31)
         for fee_code, field in school.FEE_DUE_DATE_FIELDS.items():
             amount = (clean["monthly_amount"] if fee_code in school.MONTHS_BY_FEE_CODE
                       else max(clean["droit_amount"], clean["droit_returning_amount"])
@@ -47,8 +49,15 @@ class FeeService(CrudService):
                       else clean[school.FEE_AMOUNT_FIELDS[fee_code]])
             clean[field] = V.date_iso(
                 data, field, f"Date limite - {school.FEE_ITEM_LABELS[fee_code]}",
-                required=amount > 0)
+                required=amount > 0, allow_future=True)
         return clean
+
+    @staticmethod
+    def monthly_due_date(school_year, month, day):
+        start = int(str(school_year).split("-")[0])
+        year = start if month >= 9 else start + 1
+        due_day = min(day, calendar.monthrange(year, month)[1])
+        return date(year, month, due_day).isoformat()
 
     def class_options(self):
         self.ctx.session.require(self.read_perm)
@@ -281,10 +290,25 @@ class PaymentService(CrudService):
             params)
         result = []
         for code in school.FEE_ITEM_CODES:
-            deadlines = [row[school.FEE_DUE_DATE_FIELDS[code]] for row in rows]
-            expired = any(value and date.fromisoformat(value) < today for value in deadlines)
-            missing = any(not value for value in deadlines)
-            upcoming = bool(deadlines) and not expired
+            active_deadlines = []
+            for row in rows:
+                amount = (row["monthly_amount"] if code in school.MONTHS_BY_FEE_CODE else
+                          max(row["droit_amount"], row["droit_returning_amount"])
+                          if code == "droit" else row[school.FEE_AMOUNT_FIELDS[code]])
+                if amount > 0:
+                    deadline = (
+                        FeeService.monthly_due_date(
+                            row["school_year"], school.MONTHS_BY_FEE_CODE[code],
+                            row[school.MONTHLY_DUE_DAY_FIELD])
+                        if code in school.MONTHS_BY_FEE_CODE and
+                        row[school.MONTHLY_DUE_DAY_FIELD] else
+                        row[school.FEE_DUE_DATE_FIELDS[code]]
+                        if code not in school.MONTHS_BY_FEE_CODE else None)
+                    active_deadlines.append(deadline)
+            expired = any(value and date.fromisoformat(value) < today
+                          for value in active_deadlines)
+            missing = any(not value for value in active_deadlines)
+            upcoming = bool(active_deadlines) and not expired
             suffix = (" — Échéance à renseigner" if missing and not expired else
                       " — Pas encore exigible" if upcoming else "")
             result.append({
@@ -313,6 +337,14 @@ class PaymentService(CrudService):
                         "fee_code": code,
                         "fee_label": school.FEE_ITEM_LABELS[code],
                     })
+            if row["monthly_amount"] > 0 and not row[school.MONTHLY_DUE_DAY_FIELD]:
+                missing.append({
+                    "class_id": row["class_id"],
+                    "class_name": row["class_name"],
+                    "school_year": row["school_year"],
+                    "fee_code": "monthly",
+                    "fee_label": "Écolage (tous les mois)",
+                })
         return missing
 
     def _iter_arrears(self, class_id=None, school_year=None, fee_code=None, today=None,
@@ -349,6 +381,7 @@ class PaymentService(CrudService):
             "SELECT s.id AS student_id, s.matricule, s.last_name, s.first_name, s.gender, "
             "s.tuition_discount, c.id AS class_id, c.name AS class_name, c.school_year, "
             "f.monthly_amount, "
+            f"f.{school.MONTHLY_DUE_DAY_FIELD}, "
             "CASE WHEN e.enrollment_type = 'returning' "
             "THEN f.droit_returning_amount ELSE f.droit_amount END AS droit_due, "
             "f.photocopy_amount, f.uniform_amount, "
@@ -382,8 +415,6 @@ class PaymentService(CrudService):
         paid_by_student = {
             (payment["student_id"], payment["school_year"], payment["fee_code"]): payment["paid"]
             for payment in self.db.all(payments_sql, payment_params)}
-
-        fixed_fee_codes = (*school.CORE_FEE_CODES, *school.ACTIVITY_FEE_CODES)
 
         def append_arrear(student, fee_code, due, due_month, due_date):
             if not due_date or date.fromisoformat(due_date) >= today:
@@ -426,10 +457,22 @@ class PaymentService(CrudService):
                             for code in school.FEE_ITEM_CODES
                         }
                         deadlines = {
-                            code: student[school.FEE_DUE_DATE_FIELDS[code]]
+                            code: (student[school.FEE_DUE_DATE_FIELDS[code]]
+                                   if code in school.FEE_DUE_DATE_FIELDS else None)
                             for code in school.FEE_ITEM_CODES
                         }
+                        if student[school.MONTHLY_DUE_DAY_FIELD]:
+                            deadlines.update({
+                                code: FeeService.monthly_due_date(
+                                    student["school_year"], month,
+                                    student[school.MONTHLY_DUE_DAY_FIELD])
+                                for month, code in school.MONTH_FEE_CODES.items()
+                            })
                         selected_deadline = deadlines.get(fee_code) if fee_code else None
+                        if (fee_code in school.MONTHS_BY_FEE_CODE
+                                and (not selected_deadline
+                                     or date.fromisoformat(selected_deadline) >= today)):
+                            continue
                         if fee_code and fee_code not in school.MONTHS_BY_FEE_CODE:
                             candidate_codes = (fee_code,)
                         elif fee_code:
@@ -457,7 +500,8 @@ class PaymentService(CrudService):
 
     @staticmethod
     def _arrears_sort_key(row):
-        return (row["due_date"], row["class_name"].casefold(), row["last_name"].casefold(),
+        return (school.FEE_ITEM_CODES.index(row["fee_code"]),
+                row["class_name"].casefold(), row["last_name"].casefold(),
                 row["first_name"].casefold(), row["student_id"], row["fee_code"])
 
     def arrears(self, class_id=None, school_year=None, fee_code=None, today=None, month=None):
@@ -469,6 +513,7 @@ class PaymentService(CrudService):
                      page=0, size=config.PAGE_SIZE):
         page, size = normalize_pagination(page, size)
         unique_students = set()
+        student_balances = {}
         total_balance = 0
         total = 0
 
@@ -478,6 +523,8 @@ class PaymentService(CrudService):
                 total += 1
                 total_balance += row["balance"]
                 unique_students.add(row["student_id"])
+                student_balances[row["student_id"]] = (
+                    student_balances.get(row["student_id"], 0) + row["balance"])
                 yield row
 
         # On ne trie que le strict nécessaire (page courante incluse) plutôt que
@@ -490,34 +537,38 @@ class PaymentService(CrudService):
             "total": total,
             "students": len(unique_students),
             "balance": total_balance,
+            "student_balances": student_balances,
             "page": page,
             "pages": pages,
         }
 
-    def export_arrears_csv(self, path, class_id=None, school_year=None, month=None, today=None):
+    def export_arrears(self, path, class_id=None, school_year=None, fee_code=None, today=None,
+                       month=None):
         self.ctx.session.require("payments.export")
-        rows = self.arrears(class_id, school_year, month, today)
-        columns = (
-            ("matricule", "Matricule"), ("last_name", "Nom"), ("first_name", "Prénom"),
-            ("gender", "Sexe"), ("class_name", "Classe"), ("school_year", "Année scolaire"),
-            ("fee_label", "Poste impayé"), ("month", "Mois"), ("due", "Dû (Ar)"),
-            ("paid", "Payé (Ar)"), ("balance", "Reste à payer (Ar)"),
+        rows = self.arrears(class_id, school_year, fee_code, today, month)
+        student_totals = {}
+        for row in rows:
+            key = row["student_id"]
+            student_totals[key] = student_totals.get(key, 0) + row["balance"]
+        headers = (
+            "Matricule", "Nom", "Prénom", "Classe", "Frais", "Date limite",
+            "Montant dû (Ar)", "Montant payé (Ar)", "Reste à payer (Ar)",
+            "Total restant élève (Ar)",
         )
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", newline="", encoding="utf-8-sig") as file:
-            if hasattr(os, "fchmod"):          # absent sous Windows (Python < 3.13)
-                os.fchmod(file.fileno(), 0o600)
-            writer = csv.writer(file)
-            writer.writerow([label for _, label in columns])
-            for row in rows:
-                gender = {"M": "Masculin", "F": "Féminin"}.get(row["gender"], "")
-                writer.writerow([
-                    csv_safe(gender if key == "gender" else
-                             school.MONTH_NAMES[row[key]] if key == "month" and row[key]
-                             else row[key])
-                    for key, _ in columns
-                ])
+        values = (
+            [
+                row["matricule"], row["last_name"], row["first_name"], row["class_name"],
+                row["fee_label"], row["due_date"], row["due"], row["paid"], row["balance"],
+                student_totals[row["student_id"]],
+            ]
+            for row in rows
+        )
+        write_table(path, headers, values)
         return len(rows)
+
+    def export_arrears_csv(self, path, class_id=None, school_year=None, month=None, today=None):
+        return self.export_arrears(
+            path, class_id=class_id, school_year=school_year, today=today, month=month)
 
 
 class ExpenseService(CrudService):

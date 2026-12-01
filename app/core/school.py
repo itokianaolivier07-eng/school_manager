@@ -39,7 +39,11 @@ FEE_ITEM_LABELS = {
     **{code: MONTH_NAMES[month] for month, code in MONTH_FEE_CODES.items()},
 }
 FEE_ITEM_CODES = CORE_FEE_CODES + tuple(MONTHS_BY_FEE_CODE) + ACTIVITY_FEE_CODES
-FEE_DUE_DATE_FIELDS = {code: f"due_date_{code}" for code in FEE_ITEM_CODES}
+MONTHLY_DUE_DAY_FIELD = "monthly_due_day"
+FEE_DUE_DATE_FIELDS = {
+    code: f"due_date_{code}" for code in FEE_ITEM_CODES
+    if code not in MONTHS_BY_FEE_CODE
+}
 FEE_AMOUNT_FIELDS = {
     "droit": "droit_amount",
     "photocopie": "photocopy_amount",

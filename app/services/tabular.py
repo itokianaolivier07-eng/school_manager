@@ -17,6 +17,8 @@ def _text(value):
         return ""
     if isinstance(value, (date, datetime)):
         return value.date().isoformat() if isinstance(value, datetime) else value.isoformat()
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
     return str(value).strip()
 
 
@@ -179,5 +181,12 @@ def write_table(path, headers, rows):
     writer = writers.get(extension)
     if writer is None:
         raise ValidationError("Format non pris en charge. Utilisez CSV, XLSX, XLS ou ODS.")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        else:
+            os.chmod(path, 0o600)
+    finally:
+        os.close(fd)
     writer(path, headers, rows)
-    os.chmod(path, 0o600)

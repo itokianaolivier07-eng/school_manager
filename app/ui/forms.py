@@ -34,6 +34,8 @@ class FormDialog(QDialog):
         self.fields = fields
         self.widgets = {}
         self.time_enabled = {}
+        self.date_enabled = {}
+        self.optional_enabled = {}
         self.readonly = readonly
         initial = initial or {}
         form = self.form = QGridLayout() if columns > 1 else QFormLayout()
@@ -46,13 +48,18 @@ class FormDialog(QDialog):
                 w.setEnabled(False)
             self.widgets[f.name] = w
             field_widget = w
-            if f.kind == "time":
+            if f.kind in ("time", "date_optional", "number_optional"):
                 enabled = QCheckBox("Renseigner")
                 enabled.setChecked(bool(initial.get(f.name)))
                 enabled.setEnabled(not readonly)
                 enabled.toggled.connect(w.setEnabled)
                 w.setEnabled(enabled.isChecked() and not readonly)
-                self.time_enabled[f.name] = enabled
+                if f.kind == "time":
+                    self.time_enabled[f.name] = enabled
+                elif f.kind == "date_optional":
+                    self.date_enabled[f.name] = enabled
+                else:
+                    self.optional_enabled[f.name] = enabled
                 field_layout = QHBoxLayout()
                 field_layout.setContentsMargins(0, 0, 0, 0)
                 field_layout.addWidget(enabled)
@@ -114,7 +121,7 @@ class FormDialog(QDialog):
                 w.setPlaceholderText("Laisser vide pour ne pas changer" if value is not None else "")
                 w.setText("")
             return w
-        if f.kind == "date":
+        if f.kind in ("date", "date_optional"):
             w = QDateEdit()
             w.setCalendarPopup(True)
             w.setDisplayFormat("yyyy-MM-dd")
@@ -128,7 +135,7 @@ class FormDialog(QDialog):
             t = QTime.fromString(str(value or ""), "HH:mm")
             w.setTime(t if t.isValid() else QTime(8, 0))
             return w
-        if f.kind == "number":
+        if f.kind in ("number", "number_optional"):
             w = QDoubleSpinBox()
             w.setDecimals(f.decimals)
             w.setRange(f.minimum, f.maximum)
@@ -157,8 +164,12 @@ class FormDialog(QDialog):
                 out[f.name] = w.date().toString("yyyy-MM-dd")
             elif f.kind == "time":
                 out[f.name] = w.time().toString("HH:mm") if self.time_enabled[f.name].isChecked() else None
+            elif f.kind == "date_optional":
+                out[f.name] = w.date().toString("yyyy-MM-dd") if self.date_enabled[f.name].isChecked() else None
             elif f.kind == "number":
                 out[f.name] = w.value()
+            elif f.kind == "number_optional":
+                out[f.name] = w.value() if self.optional_enabled[f.name].isChecked() else None
             else:
                 out[f.name] = w.currentData()
         return out

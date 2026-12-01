@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from PyQt6.QtCore import QSignalBlocker
 from PyQt6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QComboBox, QLabel
 
@@ -98,17 +100,28 @@ def students_view(sv, ctx, on_change=None):
               Field("status", "Statut", "combo", required=True, choices=STATUS)]
 
     def import_csv(view):
-        path, _ = QFileDialog.getOpenFileName(view, "Importer des élèves", "", "CSV (*.csv)")
+        formats = "Fichiers tabulaires (*.csv *.xlsx *.xls *.ods)"
+        path, _ = QFileDialog.getOpenFileName(view, "Importer des élèves", "", formats)
         if path:
-            r = sv.students.import_csv(path)
+            r = sv.students.import_file(path)
             detail = "\n".join(f"Ligne {n} : {m}" for n, m in r.errors[:10])
             QMessageBox.information(view, "Import terminé", f"{r.inserted} ajoutés, {r.duplicates} doublons, {len(r.errors)} erreurs.\n{detail}")
             view.notify_changed()
 
     def export_csv(view):
-        path, _ = QFileDialog.getSaveFileName(view, "Exporter les élèves", "eleves.csv", "CSV (*.csv)")
+        formats = "CSV (*.csv);;Excel (*.xlsx);;Excel 97-2003 (*.xls);;LibreOffice Calc (*.ods)"
+        path, selected_filter = QFileDialog.getSaveFileName(
+            view, "Exporter les élèves", "eleves.csv", formats)
         if path:
-            n = sv.students.export_csv(path, view.search.text())
+            extension = {
+                    "CSV (*.csv)": ".csv",
+                    "Excel (*.xlsx)": ".xlsx",
+                    "Excel 97-2003 (*.xls)": ".xls",
+                    "LibreOffice Calc (*.ods)": ".ods",
+                }.get(selected_filter, ".csv")
+            if Path(path).suffix.lower() != extension:
+                path = str(Path(path).with_suffix(extension))
+            n = sv.students.export_file(path, view.search.text())
             QMessageBox.information(view, "Export", f"{n} ligne(s) exportée(s).")
 
     def enroll_selected(view):
@@ -155,8 +168,8 @@ def students_view(sv, ctx, on_change=None):
         year_filter, years, class_filter, classes], filter_summary=class_counts, extra_actions=[
         ("Réinscrire l'élève sélectionné", enroll_selected, "students.write"),
         ("Retirer de cette année", unenroll_selected, "students.write"),
-        ("Importer CSV", import_csv, "students.import"),
-        ("Exporter CSV", export_csv, "students.export")],
+        ("Importer un fichier", import_csv, "students.import"),
+        ("Exporter un fichier", export_csv, "students.export")],
         page_loader=lambda search, sort, desc, page: sv.students.page(
             search, sort, desc, page, class_id=classes.currentData()),
         dialog_factory=lambda title, dialog_fields, initial, parent, readonly=False: FormDialog(
